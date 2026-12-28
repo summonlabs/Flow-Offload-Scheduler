@@ -33,7 +33,7 @@ Genuine limitations, stated so that a reader does not have to discover them.
 10. **The transport is not authenticated.** It assumes a trusted, local
     neighbour, consistent with the boundary: this runtime has no security
     product surface.
-11. **Only MSVC on Windows was built and tested.** No GCC, Clang, or POSIX
+11. **Only Windows was built and tested**, with MSVC, GCC and Clang. No POSIX
     result is claimed.
 12. **No sanitizer coverage.** See `docs/validation.md`.
 13. **No hardware validation of any kind.** Every target in the test suite is a

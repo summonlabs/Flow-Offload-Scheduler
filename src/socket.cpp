@@ -4,6 +4,7 @@
 
 #include "socket.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -13,6 +14,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -25,6 +27,7 @@ namespace {
 
 #if defined(_WIN32)
 using RawSocket = SOCKET;
+using SocketLength = int;
 constexpr RawSocket kInvalidRaw = INVALID_SOCKET;
 
 std::once_flag g_wsa_once;
@@ -40,6 +43,7 @@ void initialise_winsock() noexcept {
 }
 #else
 using RawSocket = int;
+using SocketLength = std::size_t;
 constexpr RawSocket kInvalidRaw = -1;
 
 [[nodiscard]] RawSocket to_raw(std::uintptr_t value) noexcept {
@@ -76,13 +80,12 @@ bool ensure_socket_runtime() noexcept {
 
 Socket::Socket(std::uintptr_t raw) noexcept : raw_(raw) {}
 
-Socket::Socket(Socket&& other) noexcept : raw_(other.raw_) { other.raw_ = kInvalid; }
+Socket::Socket(Socket&& other) noexcept : raw_(other.raw_.exchange(kInvalid)) {}
 
 Socket& Socket::operator=(Socket&& other) noexcept {
   if (this != &other) {
     close();
-    raw_ = other.raw_;
-    other.raw_ = kInvalid;
+    raw_ = other.raw_.exchange(kInvalid);
   }
   return *this;
 }
@@ -92,15 +95,30 @@ Socket::~Socket() { close(); }
 bool Socket::valid() const noexcept { return raw_ != kInvalid; }
 
 void Socket::close() noexcept {
-  if (raw_ == kInvalid) {
+  const std::uintptr_t raw = raw_.exchange(kInvalid);
+  if (raw == kInvalid) {
     return;
   }
 #if defined(_WIN32)
-  ::closesocket(to_raw(raw_));
+  ::closesocket(to_raw(raw));
 #else
-  ::close(to_raw(raw_));
+  ::close(to_raw(raw));
 #endif
-  raw_ = kInvalid;
+}
+
+void Socket::interrupt() const noexcept {
+  const std::uintptr_t raw = raw_.load();
+  if (raw == kInvalid) {
+    return;
+  }
+#if defined(_WIN32)
+  // shutdown() does not end a call another thread is already blocked in;
+  // cancelling the pending input and output of the socket does.
+  ::shutdown(to_raw(raw), SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(raw), nullptr);
+#else
+  ::shutdown(to_raw(raw), SHUT_RDWR);
+#endif
 }
 
 bool listen_on(const std::string& address, std::uint16_t port, std::uint16_t& bound_port,
@@ -187,10 +205,17 @@ bool accept_connection(const Socket& listener, Socket& out, ReasonCode& failure)
       out = Socket(static_cast<std::uintptr_t>(raw));
       return true;
     }
-    if (is_transient(last_error())) {
+    const int error = last_error();
+    if (is_transient(error)) {
       continue;
     }
-    failure = listener.valid() ? ReasonCode::ProtocolIoError : ReasonCode::ProtocolShuttingDown;
+    // A socket that is closed or does not listen never accepts again.
+#if defined(_WIN32)
+    const bool permanent = error == WSAENOTSOCK || error == WSAEINVAL || error == WSAEOPNOTSUPP;
+#else
+    const bool permanent = error == EBADF || error == ENOTSOCK || error == EINVAL || error == EOPNOTSUPP;
+#endif
+    failure = permanent ? ReasonCode::ProtocolShuttingDown : ReasonCode::ProtocolIoError;
     return false;
   }
 }
@@ -248,8 +273,15 @@ bool send_all(const Socket& socket, std::span<const std::byte> data, ReasonCode&
   while (sent < data.size()) {
     const std::size_t remaining = data.size() - sent;
     const int chunk = remaining > 1U << 20U ? static_cast<int>(1U << 20U) : static_cast<int>(remaining);
-    const int written = ::send(to_raw(socket.raw()),
-                               reinterpret_cast<const char*>(data.data() + sent), chunk, 0);
+#if defined(_WIN32)
+    constexpr int kSendFlags = 0;
+#else
+    // A peer that is gone is an error of this call, not a signal to the process.
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+    const int written = static_cast<int>(
+        ::send(to_raw(socket.raw()), reinterpret_cast<const char*>(data.data() + sent),
+               static_cast<SocketLength>(chunk), kSendFlags));
     if (written <= 0) {
       if (written < 0 && is_transient(last_error())) {
         continue;
@@ -271,8 +303,9 @@ bool recv_exact(const Socket& socket, std::span<std::byte> data, ReasonCode& fai
   while (received < data.size()) {
     const std::size_t remaining = data.size() - received;
     const int chunk = remaining > 1U << 20U ? static_cast<int>(1U << 20U) : static_cast<int>(remaining);
-    const int read = ::recv(to_raw(socket.raw()),
-                            reinterpret_cast<char*>(data.data() + received), chunk, 0);
+    const int read = static_cast<int>(::recv(to_raw(socket.raw()),
+                                             reinterpret_cast<char*>(data.data() + received),
+                                             static_cast<SocketLength>(chunk), 0));
     if (read == 0) {
       // Orderly close before the requested bytes arrived: a truncated frame is
       // never accepted as a complete one.

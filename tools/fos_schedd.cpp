@@ -5,10 +5,14 @@
 // Prints "READY <port>" on standard output once the listener is bound, which is
 // how a supervising process learns the chosen ephemeral port without polling.
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "flow_offload/engine.hpp"
@@ -24,7 +28,15 @@ struct Options {
   bool persist = false;
 };
 
+/// A whole decimal number up to \p limit, or nothing.
+bool parse_number(const char* text, unsigned long limit, unsigned long& out) {
+  const char* const end = text + std::strlen(text);
+  const auto [rest, error] = std::from_chars(text, end, out);
+  return error == std::errc{} && rest == end && out <= limit;
+}
+
 bool parse(int argc, char** argv, Options& out) {
+  unsigned long number = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string token = argv[i];
     if (token == "--store" && i + 1 < argc) {
@@ -33,9 +45,15 @@ bool parse(int argc, char** argv, Options& out) {
     } else if (token == "--bind" && i + 1 < argc) {
       out.bind_address = argv[++i];
     } else if (token == "--port" && i + 1 < argc) {
-      out.port = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+      if (!parse_number(argv[++i], 65535UL, number)) {
+        return false;
+      }
+      out.port = static_cast<std::uint16_t>(number);
     } else if (token == "--workers" && i + 1 < argc) {
-      out.workers = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      if (!parse_number(argv[++i], flow_offload::kMaxWorkers, number)) {
+        return false;
+      }
+      out.workers = static_cast<std::uint32_t>(number);
     } else if (token == "--no-persist") {
       out.persist = false;
     } else {

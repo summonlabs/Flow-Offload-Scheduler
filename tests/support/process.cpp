@@ -22,7 +22,7 @@
 namespace fostest {
 namespace {
 
-std::string quote(const std::string& value) {
+[[maybe_unused]] std::string quote(const std::string& value) {
   std::string out = "\"";
   for (const char ch : value) {
     if (ch == '"') {

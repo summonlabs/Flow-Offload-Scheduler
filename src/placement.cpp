@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -95,15 +96,6 @@ void add_step(std::vector<ExplanationStep>& steps, ReasonCode code, std::uint64_
   steps.push_back(std::move(step));
 }
 
-void append_refusal_summary(std::vector<ReasonCount>& summary,
-                            const std::map<std::uint32_t, std::uint64_t>& counts) {
-  summary.clear();
-  summary.reserve(counts.size());
-  for (const auto& entry : counts) {
-    summary.push_back(ReasonCount{static_cast<ReasonCode>(entry.first), entry.second});
-  }
-}
-
 }  // namespace
 
 Sha256Digest placement_request_digest(const PlacementRequest& request) noexcept {
@@ -167,6 +159,10 @@ Sha256Digest placement_result_digest(const PlacementResult& result) noexcept {
     return Sha256Digest{};
   }
   return Sha256::of(writer.bytes());
+}
+
+bool Engine::Impl::domain_permitted_locked(ExecutionDomain domain) const {
+  return fallback_allowed(policy, preferred_domain(policy), domain);
 }
 
 ReasonCode Engine::Impl::evaluate_target_locked(const FlowDescriptor& flow, const TargetState& target,
@@ -265,8 +261,10 @@ ReasonCode Engine::Impl::evaluate_target_locked(const FlowDescriptor& flow, cons
         anchor_target_it->second.descriptor.host != descriptor.host) {
       return ReasonCode::RejectedAffinityUnsatisfiable;
     }
+    // Two targets without a device are not on the same one.
     if (flow.locality == LocalityKind::SameDeviceAsFlow &&
-        anchor_target_it->second.descriptor.device != descriptor.device) {
+        (!descriptor.device.is_valid() ||
+         anchor_target_it->second.descriptor.device != descriptor.device)) {
       return ReasonCode::RejectedAffinityUnsatisfiable;
     }
   }
@@ -274,19 +272,22 @@ ReasonCode Engine::Impl::evaluate_target_locked(const FlowDescriptor& flow, cons
   out.load_evidence_present = target.has_load && !target.conflicting;
   out.load_evidence_fresh = false;
   EffectiveLoad load = effective_load_locked(target, instant);
-  if (load.known && out.load_evidence_present && config.evidence_freshness.nanos() > 0U) {
+  if (load.known && out.load_evidence_present) {
     out.load_evidence_fresh =
+        config.evidence_freshness.nanos() == 0U ||
         saturating_elapsed(instant, target.load.observed_at).nanos() <=
-        config.evidence_freshness.nanos();
+            config.evidence_freshness.nanos();
   }
   if (!load.known) {
-    if (!policy.allow_placement_without_load_evidence) {
+    if (!policy.allow_placement_without_load_evidence ||
+        load.reason == ReasonCode::RejectedCapacityOverflow) {
       return load.reason;
     }
     // Explicit, auditable opt-in. The decision is recorded as
     // AcceptedWithoutLoadEvidence so the missing evidence stays visible.
+    // What this runtime committed to the target itself is known all the same.
     load.known = true;
-    load.used = CapacityVector::zero();
+    load.used = target.scheduled;
   }
   out.effective_used = load.used;
   if (load.used.exceeds_any(descriptor.capacity)) {
@@ -300,6 +301,14 @@ ReasonCode Engine::Impl::evaluate_target_locked(const FlowDescriptor& flow, cons
     return ReasonCode::RejectedCapacityOverflow;
   }
   if (!out.available.dominates(required_total)) {
+    return ReasonCode::RejectedCapacityInsufficient;
+  }
+  // Whatever the load model trusts, committed demand never exceeds the capacity.
+  CapacityVector committed{};
+  if (!checked_add(target.scheduled, flow.demand, committed)) {
+    return ReasonCode::RejectedCapacityOverflow;
+  }
+  if (committed.exceeds_any(after_reserve)) {
     return ReasonCode::RejectedCapacityInsufficient;
   }
   CapacityVector after{};
@@ -360,6 +369,15 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
   if (request.base_schedule_generation.is_valid() &&
       request.base_schedule_generation != s.schedule_generation) {
     result.status = ReasonCode::RejectedStaleScheduleGeneration;
+    s.record_refusal_locked(result.status);
+    return result;
+  }
+
+  if (!request.dry_run &&
+      s.schedule_generation.value() == std::numeric_limits<std::uint64_t>::max()) {
+    // A generation counter that wrapped would allow a stale generation to
+    // compare equal to a fresh one, so it is refused rather than reused.
+    result.status = ReasonCode::RejectedInternalInvariant;
     s.record_refusal_locked(result.status);
     return result;
   }
@@ -440,6 +458,11 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
                           }),
               items.end());
 
+  std::optional<EngineImage> before;
+  if (!request.dry_run) {
+    before = s.image_locked();
+  }
+
   const std::uint32_t max_alternatives =
       request.max_alternatives == 0U
           ? static_cast<std::uint32_t>(s.config.max_alternatives)
@@ -449,6 +472,9 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
   // before anything is committed.
   std::map<TargetId, CapacityVector> planned_add;
   std::map<TargetId, CapacityVector> planned_release;
+  // Exclusive state this batch has given to a flow. Two flows of one batch must
+  // not get the same state any more than two requests may.
+  std::map<ExclusiveStateKeyId, FlowId> planned_holders;
   std::map<std::uint32_t, std::uint64_t> batch_refusals;
 
   bool any_change = false;
@@ -506,6 +532,12 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
 
     if (flow.statefulness == Statefulness::Stateful) {
       const StateHolder* holder = s.find_holder_locked(flow.exclusive_state_key);
+      const auto planned_it = planned_holders.find(flow.exclusive_state_key);
+      StateHolder planned{};
+      if (holder == nullptr && planned_it != planned_holders.end()) {
+        planned.flow = planned_it->second;
+        holder = &planned;
+      }
       if (holder != nullptr &&
           (holder->flow != flow.flow || holder->flow_generation != flow.generation)) {
         // Exclusive state is live elsewhere. It is never double-assigned.
@@ -527,8 +559,24 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
       current = &current_it->second;
     }
 
+    // A flow whose exclusive state is live, or that is on its way already, stays
+    // where it is: only a migration can take it anywhere else. The state is gone
+    // with the target only when the target was removed or replaced.
+    const bool in_flight = s.attempt_in_flight_locked(flow.flow);
+    bool bound = false;
+    if (current != nullptr) {
+      const auto home = s.targets.find(current->target);
+      const bool home_exists = home != s.targets.end() &&
+                               home->second.descriptor.incarnation == current->incarnation &&
+                               !lifecycle_is_terminal(home->second.descriptor.lifecycle);
+      bound = in_flight || (flow.statefulness == Statefulness::Stateful && home_exists);
+    }
+    const ReasonCode bound_reason = in_flight ? ReasonCode::RejectedMigrationAlreadyInFlight
+                                              : ReasonCode::RejectedMigrationContractMissing;
+
     std::vector<RankedCandidate> ranked;
     std::vector<CandidateView> refused;
+    std::vector<ReasonCode> reasons;
     for (const auto& target_entry : s.targets) {
       TargetState local = target_entry.second;
       const auto add_it = planned_add.find(target_entry.first);
@@ -544,33 +592,41 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
       if (release_it != planned_release.end()) {
         local.scheduled = saturating_sub(local.scheduled, release_it->second);
       }
+      const bool is_current = current != nullptr && current->target == target_entry.first;
+      if (is_current) {
+        // The flow is part of this load already; it is not added a second time.
+        local.scheduled = saturating_sub(local.scheduled, flow.demand);
+      }
       CandidateView view{};
-      const ReasonCode verdict =
+      ReasonCode verdict =
           s.evaluate_target_locked(flow, local, request.evaluation_instant, view);
+      if (verdict == ReasonCode::Ok && bound && !is_current) {
+        verdict = bound_reason;
+      }
       view.eligible = verdict == ReasonCode::Ok;
       view.reason = verdict;
       if (view.eligible) {
         RankKey key{};
-        const bool sticky = s.policy.sticky && current != nullptr &&
-                            current->target == view.target &&
+        const bool sticky = (s.policy.sticky || bound) && is_current &&
                             current->incarnation == view.incarnation;
         const ReasonCode keyed = key_for(view, sticky, preferred, key);
         if (keyed != ReasonCode::Ok) {
           view.eligible = false;
           view.reason = keyed;
-          if (refused.size() < kMaxRankedCandidates) {
-            refused.push_back(view);
-          }
-          continue;
-        }
-        if (ranked.size() < kMaxRankedCandidates) {
+        } else {
+          // Every eligible target takes part: which one is best is not known
+          // before all of them are ranked.
           RankedCandidate entry{};
           entry.key = key;
           entry.view = view;
           ranked.push_back(entry);
         }
-      } else if (refused.size() < kMaxRankedCandidates) {
-        refused.push_back(view);
+      }
+      if (!view.eligible) {
+        reasons.push_back(view.reason);
+        if (refused.size() < kMaxRankedCandidates) {
+          refused.push_back(view);
+        }
       }
     }
 
@@ -584,11 +640,13 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
 
     const RankedCandidate* chosen = nullptr;
     bool fallback = false;
-    if (!ranked.empty()) {
-      chosen = &ranked.front();
-      fallback = ranked.front().key.domain_rank != 0U;
-      if (fallback && !fallback_allowed(s.policy, preferred, chosen->view.domain)) {
-        chosen = nullptr;
+    for (const RankedCandidate& candidate : ranked) {
+      // The current target ranks first wherever it is. When policy forbids to
+      // fall back to its domain, the best one of the preferred domain follows.
+      if (s.domain_permitted_locked(candidate.view.domain)) {
+        chosen = &candidate;
+        fallback = candidate.key.domain_rank != 0U;
+        break;
       }
     }
 
@@ -606,11 +664,6 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
     placement.alternatives = static_cast<std::uint32_t>(ranked.size());
 
     if (chosen == nullptr) {
-      std::vector<ReasonCode> reasons;
-      reasons.reserve(refused.size() + 1);
-      for (const CandidateView& view : refused) {
-        reasons.push_back(view.reason);
-      }
       const ReasonCode dominant =
           reasons.empty() ? ReasonCode::RejectedNoEligibleTarget : s.dominant_refusal_locked(reasons);
       placement.outcome = dominant;
@@ -620,13 +673,14 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
       s.record_refusal_locked(dominant);
       if (reasons.empty()) {
         add_step(placement.explanation.refused, dominant, 0, 0,
-                 "no execution target is declared for this coordinator incarnation");
+                 ranked.empty() ? "no execution target is declared for this coordinator incarnation"
+                                : "policy forbids to fall back to the domain of every eligible target");
       }
       result.placements.push_back(std::move(placement));
       continue;
     }
 
-    const bool retained = s.policy.sticky && current != nullptr &&
+    const bool retained = (s.policy.sticky || bound) && current != nullptr &&
                           current->target == chosen->view.target &&
                           current->incarnation == chosen->view.incarnation;
     ReasonCode outcome = ReasonCode::Ok;
@@ -700,6 +754,10 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
       any_change = true;
     }
 
+    if (flow.statefulness == Statefulness::Stateful) {
+      planned_holders.emplace(flow.exclusive_state_key, flow.flow);
+    }
+
     PendingCommit pending{};
     pending.index = placement_index;
     pending.flow = flow.flow;
@@ -723,15 +781,7 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
   ScheduleGeneration published = s.schedule_generation;
   if (any_change && !request.dry_run) {
     published = ScheduleGeneration{s.schedule_generation.value() + 1U};
-    if (!published.is_valid()) {
-      // A generation counter that wrapped would allow a stale generation to
-      // compare equal to a fresh one, so it is refused rather than reused.
-      result.status = ReasonCode::RejectedInternalInvariant;
-      s.record_refusal_locked(result.status);
-      return result;
-    }
     s.schedule_generation = published;
-    s.recompute_scheduled_locked();
   }
 
   if (!request.dry_run) {
@@ -792,6 +842,11 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
         const auto existing_it = s.assignments.find(pending.flow);
         if (existing_it != s.assignments.end()) {
           assignment_id = existing_it->second.assignment;
+          if (existing_it->second.capability_generation != pending.capability) {
+            // Kept, but by a decision about the target as it is now.
+            existing_it->second.capability_generation = pending.capability;
+            existing_it->second.policy_generation = s.policy_generation;
+          }
         }
       }
       s.recommendations.emplace(recommendation.id, recommendation);
@@ -799,6 +854,8 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
       result.placements[pending.index].assignment = assignment_id;
       s.counters.recommendations_issued = saturating_increment(s.counters.recommendations_issued);
     }
+    // The next request must see the load of this one.
+    s.recompute_scheduled_locked();
   }
   result.schedule_generation = published;
   result.accepted = true;
@@ -824,8 +881,16 @@ PlacementResult place_locked(Engine::Impl& s, const PlacementRequest& request) {
     record.schedule_generation = result.schedule_generation;
     record.outcome = result.status;
     s.requests[request.request] = record;
-    s.evict_history_locked();
-    (void)s.persist_locked();
+    s.evict_history_locked(request.request);
+    const Status committed = s.commit_locked(before);
+    if (committed.failed()) {
+      // Nothing of this decision is durable, so none of it was taken.
+      PlacementResult lost{};
+      lost.request = request.request;
+      lost.status = committed.code();
+      lost.schedule_generation = s.schedule_generation;
+      return lost;
+    }
   }
   return result;
 }
@@ -876,9 +941,17 @@ RebalanceReport rebalance_locked(Engine::Impl& s, const RebalanceRequest& reques
       ++refusals[reason_value(ReasonCode::RejectedMigrationNotPermitted)];
       continue;
     }
+    if (s.attempt_in_flight_locked(flow.flow)) {
+      ++refusals[reason_value(ReasonCode::RejectedMigrationAlreadyInFlight)];
+      continue;
+    }
     const auto current_it = s.targets.find(assignment.target);
     if (current_it == s.targets.end()) {
       ++refusals[reason_value(ReasonCode::RejectedUnknownTarget)];
+      continue;
+    }
+    if (!current_it->second.descriptor.supports_migration) {
+      ++refusals[reason_value(ReasonCode::RejectedMigrationNotPermitted)];
       continue;
     }
     CapacityVector current_used{};
@@ -1013,6 +1086,10 @@ RebalanceReport rebalance_locked(Engine::Impl& s, const RebalanceRequest& reques
   report.explanation.epoch = s.epoch;
   report.explanation.boot = s.boot;
   report.explanation.evaluation_instant = request.evaluation_instant;
+  std::optional<EngineImage> before;
+  if (!request.dry_run) {
+    before = s.image_locked();
+  }
   s.counters.rebalances_executed = saturating_increment(s.counters.rebalances_executed);
   s.counters.rebalances_selected =
       saturating_add(s.counters.rebalances_selected, static_cast<std::uint64_t>(report.selected));
@@ -1021,7 +1098,13 @@ RebalanceReport rebalance_locked(Engine::Impl& s, const RebalanceRequest& reques
         saturating_add(s.counters.rebalances_truncated, static_cast<std::uint64_t>(report.truncated));
   }
   if (!request.dry_run) {
-    (void)s.persist_locked();
+    const Status committed = s.commit_locked(before);
+    if (committed.failed()) {
+      RebalanceReport lost{};
+      lost.request = request.request;
+      lost.status = committed.code();
+      return lost;
+    }
   }
   return report;
 }

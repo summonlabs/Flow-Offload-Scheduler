@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <vector>
@@ -87,6 +88,9 @@ struct Args {
     if (it == options.end()) {
       return false;
     }
+    if (it->second.empty() || it->second.front() < '0' || it->second.front() > '9') {
+      return false;
+    }
     try {
       std::size_t consumed = 0;
       const unsigned long long value = std::stoull(it->second, &consumed, 10);
@@ -100,18 +104,19 @@ struct Args {
     }
   }
 
+  /// The fallback stands for an option that was not given. One that was given and
+  /// cannot be read is refused by valid(), never replaced.
   [[nodiscard]] std::uint64_t u64_or(const std::string& key, std::uint64_t fallback) const {
     std::uint64_t value = 0;
     return get_u64(key, value) ? value : fallback;
   }
-
   [[nodiscard]] std::uint32_t u32_or(const std::string& key, std::uint32_t fallback) const {
     std::uint64_t value = 0;
-    if (!get_u64(key, value) || value > 0xFFFFFFFFULL) {
-      return fallback;
-    }
-    return static_cast<std::uint32_t>(value);
+    return get_u64(key, value) ? static_cast<std::uint32_t>(value) : fallback;
   }
+
+  /// Whether every option that was given has a value of its kind.
+  [[nodiscard]] bool valid(std::string& error) const;
 };
 
 bool parse_args(int argc, char** argv, Args& out, std::string& error) {
@@ -120,7 +125,8 @@ bool parse_args(int argc, char** argv, Args& out, std::string& error) {
     if (token.rfind("--", 0) == 0) {
       const std::string key = token.substr(2);
       if (key == "help" || key == "supports-stateful" || key == "supports-migration" ||
-          key == "allow-migration" || key == "pinned" || key == "dry-run") {
+          key == "allow-migration" || key == "pinned" || key == "dry-run" ||
+          key == "allow-missing-evidence") {
         out.options[key] = "true";
         continue;
       }
@@ -134,6 +140,16 @@ bool parse_args(int argc, char** argv, Args& out, std::string& error) {
     out.positional.push_back(token);
   }
   return true;
+}
+
+/// Reports the outcome of a command that only changes state.
+int finish(const Status& status, const char* what) {
+  if (status.ok()) {
+    std::cout << what << " " << to_string(status.code()) << "\n";
+    return kExitOk;
+  }
+  std::cerr << "fos_ctl: " << what << " failed: " << to_string(status.code()) << "\n";
+  return kExitFailure;
 }
 
 int fail(const Status& status, const char* what) {
@@ -255,6 +271,56 @@ bool evidence_state_from_name(std::string_view text, EvidenceState& out) {
     }
   }
   return false;
+}
+
+bool Args::valid(std::string& error) const {
+  static const std::set<std::string> kNumbers{
+      "target", "incarnation", "capability-generation", "topology-generation", "host", "device",
+      "pps", "bytes", "state-bytes", "entries", "reserve-pps", "reserve-bytes",
+      "reserve-state-bytes", "reserve-entries", "source", "sequence", "instant", "flow",
+      "generation", "function", "state-key", "demand-pps", "demand-bytes", "demand-state-bytes",
+      "demand-entries", "anchor", "contract", "flow-generation", "policy-generation",
+      "max-state-bytes", "observed-at", "request", "attempt", "max", "min-improvement-ppm",
+      "max-rebalance"};
+  static const std::set<std::string> kSmallNumbers{"max", "min-improvement-ppm", "max-rebalance"};
+  const auto named = [](const std::string& key, const std::string& text) {
+    ExecutionDomain domain{};
+    TargetKind kind{};
+    CostClass cost{};
+    TargetLifecycle lifecycle{};
+    DomainPreference preference{};
+    FallbackPolicy fallback{};
+    LoadModel model{};
+    EvidenceState state{};
+    CapabilityMask caps = 0;
+    if (key == "domain") return enum_from_name(text, domain);
+    if (key == "kind") return kind_from_name(text, kind);
+    if (key == "cost") return cost_from_name(text, cost);
+    if (key == "lifecycle") return lifecycle_from_name(text, lifecycle);
+    if (key == "preference") return preference_from_name(text, preference);
+    if (key == "fallback") return fallback_from_name(text, fallback);
+    if (key == "load-model") return load_model_from_name(text, model);
+    if (key == "state") return evidence_state_from_name(text, state);
+    if (key == "caps") return parse_capabilities(text, caps);
+    if (key == "statefulness") return text == "stateful" || text == "stateless";
+    if (key == "locality") {
+      return text == "none" || text == "same-host-as-flow" || text == "same-device-as-flow";
+    }
+    if (key == "sticky") return text == "true" || text == "false";
+    if (key == "format") return text == "json" || text == "text" || text == "binary";
+    return true;
+  };
+  for (const auto& option : options) {
+    std::uint64_t number = 0;
+    const bool numeric = kNumbers.count(option.first) != 0U;
+    if ((numeric && !get_u64(option.first, number)) ||
+        (kSmallNumbers.count(option.first) != 0U && number > 0xFFFFFFFFULL) ||
+        !named(option.first, option.second)) {
+      error = "option --" + option.first + " does not accept '" + option.second + "'";
+      return false;
+    }
+  }
+  return true;
 }
 
 TargetDescriptor build_target(const Args& args) {
@@ -490,7 +556,7 @@ int command_seed_demo(Engine& engine) {
 int main(int argc, char** argv) {
   Args args;
   std::string error;
-  if (!parse_args(argc, argv, args, error)) {
+  if (!parse_args(argc, argv, args, error) || !args.valid(error)) {
     std::cerr << "fos_ctl: " << error << "\n";
     print_usage();
     return kExitUsage;
@@ -603,16 +669,16 @@ int main(int argc, char** argv) {
     return kExitOk;
   }
   if (command == "declare-target") {
-    return fail(engine.declare_target(build_target(args)), "declare-target");
+    return finish(engine.declare_target(build_target(args)), "declare-target");
   }
   if (command == "register-flow") {
-    return fail(engine.register_flow(build_flow(args)), "register-flow");
+    return finish(engine.register_flow(build_flow(args)), "register-flow");
   }
   if (command == "set-policy") {
-    return fail(engine.set_policy(build_policy(args)), "set-policy");
+    return finish(engine.set_policy(build_policy(args)), "set-policy");
   }
   if (command == "register-contract") {
-    return fail(engine.register_migration_contract(build_contract(args)), "register-contract");
+    return finish(engine.register_migration_contract(build_contract(args)), "register-contract");
   }
   if (command == "ingest-load") {
     LoadEvidence evidence{};
@@ -627,7 +693,8 @@ int main(int argc, char** argv) {
     evidence.state = state;
     evidence.utilized = CapacityVector{args.u64_or("pps", 0), args.u64_or("bytes", 0),
                                        args.u64_or("state-bytes", 0), args.u64_or("entries", 0)};
-    return fail(engine.ingest_load(evidence, Timestamp{args.u64_or("instant", 1)}), "ingest-load");
+    const Timestamp instant{args.u64_or("instant", evidence.observed_at.nanos())};
+    return finish(engine.ingest_load(evidence, instant), "ingest-load");
   }
   if (command == "place") {
     PlacementRequest request{};
@@ -661,6 +728,9 @@ int main(int argc, char** argv) {
       std::cout << "  flow=" << to_string(intent.flow)
                 << " from=" << to_string(intent.source_target)
                 << " to=" << to_string(intent.destination_target) << "\n";
+    }
+    if (is_refusal(report.status)) {
+      return fail(Status{report.status}, "rebalance");
     }
     return kExitOk;
   }

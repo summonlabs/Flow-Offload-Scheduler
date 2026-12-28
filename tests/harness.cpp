@@ -4,6 +4,16 @@
 
 #include "harness.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -29,9 +39,31 @@ void report_failure(const char* file, int line, const std::string& message) {
   std::fflush(stderr);
 }
 
+namespace {
+
+/// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
+
+}  // namespace
+
 int run_all(int argc, char** argv) {
+  bind_children_to_this_process();
   const char* filter = nullptr;
+  const char* only = nullptr;
   for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--case") == 0 && i + 1 < argc) {
+      only = argv[i + 1];
+      ++i;
+      continue;
+    }
     if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
       filter = argv[i + 1];
       ++i;
@@ -47,7 +79,8 @@ int run_all(int argc, char** argv) {
   std::uint64_t executed = 0;
   std::uint64_t failed_cases = 0;
   for (const TestCase& test : registry()) {
-    if (filter != nullptr && test.name.find(filter) == std::string::npos) {
+    if ((filter != nullptr && test.name.find(filter) == std::string::npos) ||
+        (only != nullptr && test.name != only)) {
       continue;
     }
     ++executed;

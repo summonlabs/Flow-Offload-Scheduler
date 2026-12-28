@@ -6,12 +6,14 @@
 // ----------------
 //  * connection_mutex guards the live-connection registry only. It is never held
 //    while a job runs and never held while the pool is joined.
-//  * request_stop() closes sockets (which unblocks blocked reads) rather than
-//    waiting on them, so no thread ever waits on another thread's progress.
+//  * request_stop() interrupts sockets (which unblocks blocked reads) rather than
+//    waiting on them, so no thread ever waits on another thread's progress. A
+//    socket is closed only by the thread that uses it.
 //  * shutdown() joins the pool only after the registry lock has been released.
 
 #include "flow_offload/service.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -95,7 +97,8 @@ Status Service::start() {
   }
   impl_->bound_port = bound_port;
   impl_->stop_requested.store(false);
-  impl_->pool.start(impl_->config.workers, impl_->config.max_queue_depth);
+  impl_->pool.start(std::min(impl_->config.workers, kMaxWorkers),
+                    std::min(impl_->config.max_queue_depth, kMaxQueueDepth));
   impl_->started.store(true);
   return Status::accepted(ReasonCode::ProtocolOk);
 }
@@ -104,11 +107,15 @@ std::uint16_t Service::port() const { return impl_->bound_port; }
 
 void Service::request_stop() {
   impl_->stop_requested.store(true);
+  impl_->listener.interrupt();
+#if defined(_WIN32)
+  // An accept that starts only now is ended by closing the listener.
   impl_->listener.close();
+#endif
   std::lock_guard<std::mutex> lock(impl_->connection_mutex);
   for (auto& entry : impl_->connections) {
     if (entry.second) {
-      entry.second->close();
+      entry.second->interrupt();
     }
   }
 }
@@ -118,7 +125,7 @@ void Service::run() {
     ReasonCode failure = ReasonCode::Ok;
     detail::Socket accepted;
     if (!detail::accept_connection(impl_->listener, accepted, failure)) {
-      if (impl_->stop_requested.load() || !impl_->listener.valid()) {
+      if (impl_->stop_requested.load() || failure == ReasonCode::ProtocolShuttingDown) {
         break;
       }
       continue;
@@ -128,7 +135,6 @@ void Service::run() {
     }
     std::uint64_t id = 0;
     std::shared_ptr<detail::Socket> shared;
-    bool submitted = false;
     {
       std::lock_guard<std::mutex> lock(impl_->connection_mutex);
       if (impl_->connections.size() >= impl_->config.max_connections) {
@@ -140,12 +146,12 @@ void Service::run() {
       shared = std::make_shared<detail::Socket>(std::move(accepted));
       impl_->connections.emplace(id, shared);
       impl_->connections_accepted.fetch_add(1);
-      submitted = impl_->pool.try_submit([this, shared, id] { impl_->handle_connection(shared, id); });
-      if (!submitted) {
-        impl_->connections_refused.fetch_add(1);
-        shared->close();
-        impl_->connections.erase(id);
-      }
+    }
+    // Without workers the connection is served right here, and it takes the
+    // registry lock on its way out.
+    if (!impl_->pool.try_submit([this, shared, id] { impl_->handle_connection(shared, id); })) {
+      impl_->connections_refused.fetch_add(1);
+      impl_->drop_connection(id);
     }
   }
 }
@@ -491,18 +497,23 @@ Status Client::call(Operation operation, std::span<const std::byte> payload,
   ReasonCode failure = ReasonCode::Ok;
   if (!detail::send_all(impl_->socket, std::span<const std::byte>(encoded.data(), encoded.size()),
                         failure)) {
+    impl_->socket.close();
     status = failure;
     return Status::refused(status);
   }
   std::vector<std::byte> header(kFrameHeaderBytes, std::byte{0});
   if (!detail::recv_exact(impl_->socket, std::span<std::byte>(header.data(), header.size()),
                           failure)) {
+    impl_->socket.close();
     status = failure;
     return Status::refused(status);
   }
   const std::uint32_t payload_length = read_u32(header.data());
   if (payload_length > kMaxFramePayloadBytes ||
       static_cast<std::size_t>(payload_length) + kFrameOverheadBytes > impl_->max_frame_bytes) {
+    // The rest of this answer stays unread, so nothing after it can be told
+    // apart from it.
+    impl_->socket.close();
     status = ReasonCode::ProtocolOversizedFrame;
     return Status::refused(status);
   }
@@ -518,6 +529,7 @@ Status Client::call(Operation operation, std::span<const std::byte> payload,
     std::span<std::byte> tail(frame_bytes.data() + kFrameHeaderBytes,
                               static_cast<std::size_t>(payload_length) + kFrameDigestBytes);
     if (!detail::recv_exact(impl_->socket, tail, failure)) {
+      impl_->socket.close();
       status = failure;
       return Status::refused(status);
     }
@@ -530,7 +542,11 @@ Status Client::call(Operation operation, std::span<const std::byte> payload,
     return Status::refused(status);
   }
   if (reply.correlation != request.correlation) {
-    status = ReasonCode::ProtocolMalformedFrame;
+    // Calls count from one. A refusal without a call is about the frame or the
+    // connection itself, and its reason is the answer.
+    status = reply.correlation == 0U && is_refusal(reply.status)
+                 ? reply.status
+                 : ReasonCode::ProtocolMalformedFrame;
     return Status::refused(status);
   }
   response = std::move(reply.payload);

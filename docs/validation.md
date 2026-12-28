@@ -22,6 +22,7 @@ applied per target and are not exported, so a consumer never inherits them.
 | `test_concurrency` | Serial versus concurrent ingest equivalence, concurrent readers during writes, asynchronous submit/wait/cancel, repeated open/shutdown, shutdown with work in flight, determinism across concurrent submissions |
 | `test_transport` | Frame codec against every malformed shape, full control surface over a real loopback socket, adversarial frames, concurrent clients, shutdown frame |
 | `test_process` | Independent OS process serving over a real socket with a differential comparison against an in-process engine, hard kill and restart, CLI recovery across processes, interrupted commits at six durable boundaries, damaged store refused by a separate process |
+| `test_contract_<subject>` | One program per subject; each case states one sentence of the contract, and `--case NAME` runs one |
 
 No test uses a timeout, a sleep, or a poll loop. Synchronisation is always on
 completed work: a join, a condition-variable wakeup, a line read to end of

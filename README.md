@@ -247,6 +247,10 @@ ordering preservation, rollback, and exclusive handoff. Anything less is refused
 with `RejectedMigrationContractMissing`, `RejectedStatefulMigrationUnsafe` or
 `RejectedMigrationContractMismatch`.
 
+The destination has to be eligible for the flow, and its room is kept from the
+moment the intent is issued. While exclusive state is live, a placement request
+keeps the flow where it is.
+
 An exclusive state key has at most one holder at any time. A second attempt for
 the same flow is refused with `RejectedMigrationAlreadyInFlight`, and a second
 flow claiming a live key is refused with `RejectedExclusiveStateConflict`.
@@ -358,8 +362,13 @@ Recovery classifications: `clean-reopen`, `torn-tail-truncated`,
 `corrupt`, `incompatible-version`, `semantics-mismatch`, `oversized`,
 `unavailable`. A torn tail is truncated to the last intact record; a damaged
 record with intact records after it is mid-file corruption and is refused
-outright. A store that cannot be opened refuses to open — it never silently
-becomes an empty store.
+outright, and so is a damaged journal header with records behind it or a journal
+whose snapshot is missing. A store that cannot be opened refuses to open — it never
+silently becomes an empty store.
+
+A record is read back once before it is written, so nothing becomes durable that a
+later start could not read. An operation whose commit is refused is refused as a
+whole: it leaves the state in memory as it was.
 
 On restart the runtime:
 
@@ -445,8 +454,8 @@ integration is not part of this repository and is not claimed.
   sanitizer result is claimed. The compensating measures actually used are the
   Debug CRT with iterator debugging enabled, `/RTC1`, `/sdl`, `/W4 /WX`,
   exhaustive bounds-checked decoding, and adversarial input tests.
-* **GCC / Clang builds**: only MSVC was used. The CMake project carries GNU-style
-  warning flags for those compilers, but no GCC or Clang build or test run is
+* **GCC / Clang builds**: built and tested on Windows (MinGW-w64) with the
+  project's GNU-style warning flags. No GCC or Clang run on another system is
   claimed.
 * **POSIX builds**: the socket layer and file handling contain POSIX paths, but
   only the Windows paths were built and exercised.

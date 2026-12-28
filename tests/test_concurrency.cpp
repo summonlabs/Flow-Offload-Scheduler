@@ -63,44 +63,6 @@ FlowDescriptor concurrent_flow(std::uint64_t id) {
   return flow;
 }
 
-/// The semantic result of a schedule: which flow runs where, at which
-/// generations, with what committed demand. Identifier allocation order follows
-/// commit order under concurrency, so identifiers are deliberately excluded -
-/// the decisions are what must be reproducible.
-std::string schedule_fingerprint(const Engine& engine) {
-  const EngineExport state = engine.export_state();
-  std::string out;
-  for (const Assignment& assignment : state.assignments) {
-    out += std::to_string(assignment.flow.value());
-    out += ":";
-    out += std::to_string(assignment.target.value());
-    out += ":";
-    out += std::to_string(assignment.incarnation.value());
-    out += ":";
-    out += std::to_string(assignment.capability_generation.value());
-    out += ":";
-    out += std::to_string(assignment.flow_generation.value());
-    out += ":";
-    out += std::to_string(reason_value(assignment.reason));
-    out += ";";
-  }
-  out += "|schedule_generation=";
-  out += std::to_string(state.schedule_generation.value());
-  for (const TargetExport& target : state.targets) {
-    out += "|target";
-    out += std::to_string(target.descriptor.target.value());
-    out += "=";
-    out += std::to_string(target.committed.packets_per_second);
-    out += ",";
-    out += std::to_string(target.committed.bytes_per_second);
-    out += ",";
-    out += std::to_string(target.committed.state_bytes);
-    out += ",";
-    out += std::to_string(target.committed.table_entries);
-  }
-  return out;
-}
-
 /// Builds the same engine state twice: once serially and once with the ingests
 /// spread across threads. The resulting exported state must be identical.
 std::string run_serial() {
@@ -210,6 +172,10 @@ FOS_TEST(concurrent_readers_observe_consistent_state) {
       }
     });
   }
+  // The writer starts once the readers do; it would be done before them otherwise.
+  while (reads.load() < readers.size()) {
+    std::this_thread::yield();
+  }
   for (std::uint64_t round = 1; round <= 200; ++round) {
     PlacementRequest request{};
     request.request = RequestId{round};
@@ -284,8 +250,8 @@ FOS_TEST(cancelling_a_pending_operation_prevents_publication) {
       break;
     }
     operations.push_back(operation);
-    const Status status = engine.cancel(operation);
-    if (status.ok()) {
+    // An operation that was done already is accepted as well, but not cancelled.
+    if (engine.cancel(operation).code() == ReasonCode::AcceptedCancelled) {
       ++cancelled;
     }
   }

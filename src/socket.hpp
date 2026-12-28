@@ -7,6 +7,7 @@
 #ifndef FLOW_OFFLOAD_SRC_SOCKET_HPP
 #define FLOW_OFFLOAD_SRC_SOCKET_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -34,9 +35,12 @@ class Socket {
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] std::uintptr_t raw() const noexcept { return raw_; }
   void close() noexcept;
+  /// Ends every wait on this socket from another thread. The handle stays valid
+  /// until its owner closes it, so it can never mean another connection.
+  void interrupt() const noexcept;
 
  private:
-  std::uintptr_t raw_{kInvalid};
+  std::atomic<std::uintptr_t> raw_{kInvalid};
   static constexpr std::uintptr_t kInvalid = static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0));
 };
 

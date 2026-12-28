@@ -6,7 +6,8 @@
 `Draining`, `Quiesced`, `Removed`. Only `Ready` accepts new flows. A target
 that has not been declared in the current coordinator incarnation is
 `Unknown` regardless of what was persisted, so a restart cannot resurrect
-liveness.
+liveness. `Removed` is final: the target can only return as a new incarnation, also
+after a restart.
 
 **Effect state** — `Unknown`, `IntentIssued`, `Acknowledged`, `Applied`,
 `Verified`. Only `Verified` is durable across a restart.
@@ -25,7 +26,7 @@ incarnation that authorised this ended"; it can never be resumed.
 |---|---|---|
 | `FlowGeneration` | The flow's processing is redefined | Releases the previous placement and fences its attempts |
 | `TargetIncarnation` | A target is replaced | Aborts attempts touching the old incarnation; assignments keep identity but lose their effect state |
-| `CapabilityGeneration` | A target's capabilities change | Invalidates evidence and recommendations from the previous generation |
+| `CapabilityGeneration` | A target's capabilities change | Invalidates evidence and recommendations from the previous generation, and aborts attempts touching the target |
 | `TopologyGeneration` | The topology view advances | Every target declared under an older generation becomes not live |
 | `PolicyGeneration` | Policy changes | Invalidates authorizations issued under the previous policy |
 | `ScheduleGeneration` | A placement request changes the schedule | Invalidates recommendations and authorizations from the previous schedule |

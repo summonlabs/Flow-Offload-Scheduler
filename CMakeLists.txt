@@ -72,6 +72,7 @@ set_target_properties(flow_offload_scheduler PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   EXPORT_NAME FlowOffloadScheduler)
 
 target_include_directories(flow_offload_scheduler PUBLIC
@@ -89,6 +90,11 @@ if(WIN32)
   # as a link-only requirement for the static archive; no header or warning flag
   # from this project reaches a consumer.
   target_link_libraries(flow_offload_scheduler PRIVATE ws2_32)
+endif()
+if(NOT MSVC)
+  # Everywhere else threads come from a library of their own.
+  find_package(Threads REQUIRED)
+  target_link_libraries(flow_offload_scheduler PUBLIC Threads::Threads)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -142,13 +148,30 @@ if(BUILD_TESTING AND FLOW_OFFLOAD_SCHEDULER_BUILD_TESTS)
     add_test(NAME ${test_name} COMMAND test_${test_name})
   endforeach()
 
-  add_executable(test_process tests/test_process.cpp)
-  set_target_properties(test_process PROPERTIES
-    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-  target_link_libraries(test_process PRIVATE
-    flow_offload_scheduler fos_test_support)
-  fos_apply_project_warnings(test_process)
-  add_test(NAME process COMMAND test_process $<TARGET_FILE:fos_schedd>)
+  # Runs the daemon and the control tool in processes of their own.
+  if(FLOW_OFFLOAD_SCHEDULER_BUILD_TOOLS)
+    add_executable(test_process tests/test_process.cpp)
+    set_target_properties(test_process PROPERTIES
+      CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_link_libraries(test_process PRIVATE
+      flow_offload_scheduler fos_test_support)
+    fos_apply_project_warnings(test_process)
+    add_test(NAME process COMMAND test_process $<TARGET_FILE:fos_schedd>)
+  endif()
+
+  # One program per subject of the contract.
+  foreach(subject IN ITEMS placement migration store service tool)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/test_contract_${subject}.cpp" AND
+       (FLOW_OFFLOAD_SCHEDULER_BUILD_TOOLS OR NOT subject STREQUAL "tool"))
+      add_executable(test_contract_${subject} tests/contract/test_contract_${subject}.cpp)
+      set_target_properties(test_contract_${subject} PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+      target_link_libraries(test_contract_${subject} PRIVATE
+        flow_offload_scheduler fos_test_support)
+      fos_apply_project_warnings(test_contract_${subject})
+      add_test(NAME test_contract_${subject} COMMAND test_contract_${subject})
+    endif()
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------

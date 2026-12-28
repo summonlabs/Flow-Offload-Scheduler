@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "flow_offload/engine.hpp"
@@ -69,7 +70,6 @@ struct TargetState {
   bool has_load{false};
   LoadEvidence load{};
   bool conflicting{false};
-  LoadEvidence conflict_peer{};
   CapacityVector scheduled{};
 };
 
@@ -85,6 +85,17 @@ struct StateHolder {
 
 /// State of one asynchronous placement. Every field is guarded by
 /// Impl::operation_mutex.
+/// Whether an attempt can still change anything.
+[[nodiscard]] constexpr bool attempt_is_open(MigrationPhase phase) noexcept {
+  return phase != MigrationPhase::Completed && phase != MigrationPhase::Aborted &&
+         phase != MigrationPhase::Fenced;
+}
+
+/// True when \p mask has a bit this runtime does not define.
+[[nodiscard]] constexpr bool has_unknown_capability(CapabilityMask mask) noexcept {
+  return (mask >> kCapabilityCount) != 0U;
+}
+
 struct AsyncOperation {
   OperationId id{};
   OperationState state{OperationState::Pending};
@@ -100,15 +111,10 @@ struct AsyncOperation {
 /// numerically lower reason code.
 [[nodiscard]] int refusal_priority(ReasonCode code) noexcept;
 
-struct Engine::Impl {
-  explicit Impl(const EngineConfig& config);
-  ~Impl();
-
-  EngineConfig config{};
-  mutable std::mutex state_mutex;
-  bool open{false};
-  bool shutting_down{false};
-
+/// Everything an operation can change, and what is derived from it. An operation
+/// whose durable commit is refused puts all of it back: what was not committed
+/// did not happen, in memory either.
+struct EngineImage {
   CoordinatorEpoch epoch{};
   BootId boot{};
   PolicyGeneration policy_generation{};
@@ -136,6 +142,18 @@ struct Engine::Impl {
   std::uint64_t next_authorization{1};
   std::uint64_t next_attempt{1};
   std::uint64_t next_fence{1};
+};
+
+struct Engine::Impl : EngineImage {
+  explicit Impl(const EngineConfig& config);
+  ~Impl();
+
+  EngineConfig config{};
+
+  mutable std::mutex state_mutex;
+  bool open{false};
+  bool shutting_down{false};
+
   std::uint64_t next_operation{1};
 
   Store store;
@@ -147,6 +165,11 @@ struct Engine::Impl {
 
   // --- helpers; state_mutex must be held -----------------------------------
   [[nodiscard]] Status persist_locked();
+  /// The state to go back to when the commit of an operation is refused. Empty
+  /// when nothing is persisted, because then no commit can be refused.
+  [[nodiscard]] std::optional<EngineImage> image_locked() const;
+  /// Persists, and puts \p before back when that is refused.
+  [[nodiscard]] Status commit_locked(std::optional<EngineImage>& before);
   void record_refusal_locked(ReasonCode code);
   [[nodiscard]] DurableState build_durable_locked() const;
   [[nodiscard]] EffectiveLoad effective_load_locked(const TargetState& state,
@@ -157,12 +180,21 @@ struct Engine::Impl {
   void rebuild_holders_locked();
   [[nodiscard]] const StateHolder* find_holder_locked(ExclusiveStateKeyId key) const;
   [[nodiscard]] std::size_t migrations_in_flight_locked() const;
-  void evict_history_locked();
+  [[nodiscard]] bool attempt_in_flight_locked(FlowId flow) const;
+  /// Ends an attempt that will not complete, with everything that hung on it:
+  /// the handoff of the exclusive state, the fence, and the effect it claimed.
+  void end_attempt_locked(MigrationRecord& record, MigrationPhase phase, ReasonCode reason);
+  /// Ends every open attempt that starts from or goes to \p target.
+  void end_attempts_at_locked(TargetId target, ReasonCode reason);
+  /// \p latest is the request just recorded; it is never the one to go.
+  void evict_history_locked(RequestId latest = RequestId{});
   void restore_locked(const DurableState& state);
   [[nodiscard]] ReasonCode dominant_refusal_locked(const std::vector<ReasonCode>& reasons) const;
   [[nodiscard]] CapacityVector committed_demand_for_locked(TargetId target) const;
   void recompute_scheduled_locked();
   [[nodiscard]] Policy effective_policy_locked() const;
+  /// Whether policy lets a flow run in \p domain, by preference or as fallback.
+  [[nodiscard]] bool domain_permitted_locked(ExecutionDomain domain) const;
   [[nodiscard]] ReasonCode evaluate_target_locked(const FlowDescriptor& flow,
                                                   const TargetState& target, Timestamp instant,
                                                   CandidateView& out) const;

@@ -62,7 +62,7 @@ FlowDescriptor service_flow(std::uint64_t id) {
 /// Runs a service on a real loopback socket and returns a connected client.
 class ServiceFixture {
  public:
-  explicit ServiceFixture(Engine& engine) : service_(engine), engine_(&engine) {}
+  explicit ServiceFixture(Engine& engine) : service_(engine) {}
 
   bool start() {
     if (service_.start().failed()) {
@@ -92,7 +92,6 @@ class ServiceFixture {
   Service service_;
   Client client_;
   std::thread runner_;
-  Engine* engine_;
 };
 
 }  // namespace

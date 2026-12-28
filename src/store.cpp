@@ -23,9 +23,11 @@
 
 #include "flow_offload/store.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -37,6 +39,7 @@
 #include <io.h>
 #include <share.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -85,9 +88,11 @@ std::uint64_t get_u64(const std::byte* p) noexcept {
 /// the runtime is running.
 [[nodiscard]] std::FILE* open_shared(const std::filesystem::path& path, const char* mode) noexcept {
 #if defined(_WIN32)
-  return ::_fsopen(path.string().c_str(), mode, _SH_DENYNO);
+  // The path as it is: not every directory has a name in the active code page.
+  const std::wstring wide_mode(mode, mode + std::strlen(mode));
+  return ::_wfsopen(path.c_str(), wide_mode.c_str(), _SH_DENYNO);
 #else
-  return std::fopen(path.string().c_str(), mode);
+  return std::fopen(path.c_str(), mode);
 #endif
 }
 
@@ -157,16 +162,26 @@ struct RecoveryPass {
   bool torn_tail{false};
 };
 
-[[nodiscard]] bool probe_journal_header(const std::vector<std::byte>& bytes) noexcept {
-  if (bytes.size() < kJournalHeaderSize) {
-    return false;
+/// Whether a complete record starts anywhere behind \p offset. Only the last
+/// record can be torn; anything damaged before an intact one is damage.
+[[nodiscard]] bool intact_record_follows(const std::vector<std::byte>& bytes,
+                                         std::size_t offset) noexcept {
+  for (std::size_t scan = offset + 1; scan + kRecordHeaderSize <= bytes.size(); ++scan) {
+    const std::uint32_t length = get_u32(bytes.data() + scan);
+    if (length > kMaxJournalRecordBytes) {
+      continue;
+    }
+    const std::size_t total = kRecordHeaderSize + length + kDigestSize;
+    if (total > bytes.size() - scan) {
+      continue;
+    }
+    Sha256Digest stored{};
+    std::memcpy(stored.bytes.data(), bytes.data() + scan + kRecordHeaderSize + length, kDigestSize);
+    if (digest_range(bytes, scan, scan + kRecordHeaderSize + length) == stored) {
+      return true;
+    }
   }
-  if (std::memcmp(bytes.data(), kJournalMagic, sizeof(kJournalMagic)) != 0) {
-    return false;
-  }
-  Sha256Digest stored{};
-  std::memcpy(stored.bytes.data(), bytes.data() + 64, kDigestSize);
-  return digest_range(bytes, 0, 64) == stored;
+  return false;
 }
 
 [[nodiscard]] RecoveryPass recover(const StoreConfig& config) noexcept {
@@ -258,6 +273,8 @@ struct RecoveryPass {
   }
 
   bool journal_used = false;
+  bool header_damaged = false;
+  bool base_without_snapshot = false;
   bool torn_tail = false;
   std::size_t last_good = 0;
 
@@ -282,6 +299,7 @@ struct RecoveryPass {
     } else if (std::memcmp(bytes.data(), kJournalMagic, sizeof(kJournalMagic)) != 0) {
       torn_tail = true;
       last_good = 0;
+      header_damaged = bytes.size() > kJournalHeaderSize;
       report.detail = "journal magic mismatch";
     } else {
       const std::uint32_t container_version = get_u32(bytes.data() + 8);
@@ -305,10 +323,12 @@ struct RecoveryPass {
       if (digest_range(bytes, 0, 64) != stored_header_digest) {
         torn_tail = true;
         last_good = 0;
+        header_damaged = bytes.size() > kJournalHeaderSize;
         report.detail = "journal header digest mismatch";
       } else {
         pass.journal_header_ok = true;
         const std::uint64_t base_sequence = get_u64(bytes.data() + 16);
+        base_without_snapshot = !snapshot_exists && base_sequence > 0U;
         if (pass.snapshot_used && base_sequence > pass.sequence) {
           report.kind = RecoveryKind::Corrupt;
           report.code = ReasonCode::RecoveryCorruptJournal;
@@ -339,6 +359,13 @@ struct RecoveryPass {
           const std::uint8_t record_kind = std::to_integer<std::uint8_t>(bytes[offset + 12]);
           const std::size_t total = kRecordHeaderSize + payload_length + kDigestSize;
           if (available < total) {
+            if (intact_record_follows(bytes, offset)) {
+              report.kind = RecoveryKind::Corrupt;
+              report.code = ReasonCode::RecoveryCorruptJournal;
+              report.usable = false;
+              report.detail = "journal record length is damaged with intact records after it";
+              return pass;
+            }
             torn_tail = true;
             report.detail = "journal ends inside a record payload";
             break;
@@ -351,25 +378,7 @@ struct RecoveryPass {
           if (computed != stored) {
             // A damaged record followed by an intact one is mid-file corruption
             // and must never be silently skipped.
-            bool found_valid_after = false;
-            for (std::size_t scan = offset + 1; scan + kRecordHeaderSize <= bytes.size(); ++scan) {
-              const std::uint32_t scan_length = get_u32(bytes.data() + scan);
-              if (scan_length > kMaxJournalRecordBytes) {
-                continue;
-              }
-              const std::size_t scan_total = kRecordHeaderSize + scan_length + kDigestSize;
-              if (scan_total > bytes.size() - scan) {
-                continue;
-              }
-              Sha256Digest scan_stored{};
-              std::memcpy(scan_stored.bytes.data(),
-                          bytes.data() + scan + kRecordHeaderSize + scan_length, kDigestSize);
-              if (digest_range(bytes, scan, scan + kRecordHeaderSize + scan_length) == scan_stored) {
-                found_valid_after = true;
-                break;
-              }
-            }
-            if (found_valid_after) {
+            if (intact_record_follows(bytes, offset)) {
               report.kind = RecoveryKind::Corrupt;
               report.code = ReasonCode::RecoveryCorruptJournal;
               report.usable = false;
@@ -417,7 +426,24 @@ struct RecoveryPass {
     }
   }
 
+  if (header_damaged) {
+    // The header is written before the first record, so records behind it mean
+    // that it was complete once.
+    report.kind = RecoveryKind::Corrupt;
+    report.code = ReasonCode::RecoveryCorruptJournal;
+    report.usable = false;
+    report.detail = "journal header is damaged with records after it";
+    return pass;
+  }
+
   if (!pass.has_state) {
+    if (base_without_snapshot) {
+      report.kind = RecoveryKind::Corrupt;
+      report.code = ReasonCode::RecoveryCorruptSnapshot;
+      report.usable = false;
+      report.detail = "the snapshot the journal continues is missing";
+      return pass;
+    }
     if (snapshot_damaged) {
       report.kind = RecoveryKind::Corrupt;
       report.code = ReasonCode::RecoveryCorruptSnapshot;
@@ -434,6 +460,8 @@ struct RecoveryPass {
       report.detail = report.detail.empty() ? "journal tail was truncated" : report.detail;
       report.snapshot_used = false;
       report.journal_used = false;
+      pass.journal_good_bytes = last_good;
+      pass.torn_tail = true;
       return pass;
     }
     report.kind = RecoveryKind::EmptyStore;
@@ -580,6 +608,7 @@ bool Store::write_atomic(const std::filesystem::path& target, std::span<const st
     failure = ReasonCode::PersistCommitFailed;
     return false;
   }
+  run_hook(CrashPoint::AfterSnapshotWriteBeforeRename);
   // While a reader has the target open (an inspection of the store, an
   // antivirus or indexing scan) the rename fails on Windows until the reader
   // closes the file, so it is retried for a bounded time (about 2 s). A
@@ -594,9 +623,13 @@ bool Store::write_atomic(const std::filesystem::path& target, std::span<const st
 #if defined(_WIN32)
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
     std::error_code kind;
-    const bool transient = ec.category() == std::system_category() &&
-                           (ec.value() == 5 || ec.value() == 32 || ec.value() == 33) &&
-                           !std::filesystem::is_directory(target, kind);
+    // Some standard libraries report them as the POSIX errors they come closest to.
+    const bool in_use = (ec.category() == std::system_category() &&
+                         (ec.value() == 5 || ec.value() == 32 || ec.value() == 33)) ||
+                        ec == std::errc::permission_denied ||
+                        ec == std::errc::device_or_resource_busy ||
+                        ec == std::errc::no_lock_available;
+    const bool transient = in_use && !std::filesystem::is_directory(target, kind);
 #else
     const bool transient = false;
 #endif
@@ -610,6 +643,20 @@ bool Store::write_atomic(const std::filesystem::path& target, std::span<const st
     failure = ReasonCode::PersistCommitFailed;
     return false;
   }
+#if !defined(_WIN32)
+  // The new name is durable only once its directory has reached the device.
+  if (config_.flush_to_device) {
+    const int directory = ::open(target.parent_path().c_str(), O_RDONLY);
+    const bool synced = directory >= 0 && ::fsync(directory) == 0;
+    if (directory >= 0) {
+      ::close(directory);
+    }
+    if (!synced) {
+      failure = ReasonCode::PersistCommitFailed;
+      return false;
+    }
+  }
+#endif
   return true;
 }
 
@@ -666,7 +713,8 @@ RecoveryReport Store::open() {
   }
 
   ReasonCode failure = ReasonCode::Ok;
-  const bool header_usable = pass.journal_exists && pass.journal_header_ok && !pass.torn_tail;
+  // The records before a torn one stay where they are: they may be all there is.
+  const bool header_usable = pass.journal_exists && pass.journal_header_ok;
   if (!header_usable) {
     const std::uint64_t base = pass.snapshot_used ? pass.sequence : 0;
     const Sha256Digest base_digest = pass.snapshot_used ? pass.snapshot_digest : Sha256Digest{};
@@ -705,7 +753,16 @@ RecoveryReport Store::open() {
   return recovery_;
 }
 
-RecoveryReport Store::verify_integrity() const { return recover(config_).report; }
+RecoveryReport Store::verify_integrity() const {
+  if (config_.directory.empty()) {
+    RecoveryReport report{};
+    report.kind = RecoveryKind::Unavailable;
+    report.code = ReasonCode::RejectedStoreUnavailable;
+    report.detail = "no store directory configured";
+    return report;
+  }
+  return recover(config_).report;
+}
 
 bool Store::rewrite_journal(std::uint64_t base_sequence, const Sha256Digest& base_digest,
                             ReasonCode& failure) {
@@ -763,6 +820,16 @@ bool Store::append_record(const DurableState& state, ReasonCode& failure) {
     failure = ReasonCode::RejectedOversizedInput;
     return false;
   }
+  {
+    // Only what recovery can read back may become durable.
+    CanonicalReader reader(payload.bytes());
+    DurableState readable{};
+    if (!decode(reader, readable) || reader.failed() || !reader.at_end()) {
+      failure = reader.failed() ? reader.reason() : ReasonCode::RejectedNonCanonicalEncoding;
+      return false;
+    }
+  }
+
   const std::size_t total = kRecordHeaderSize + payload.size() + kDigestSize;
   if (journal_bytes_ + total > config_.max_journal_bytes) {
     failure = ReasonCode::PersistRotationRequired;
@@ -793,12 +860,13 @@ bool Store::append_record(const DurableState& state, ReasonCode& failure) {
     return false;
   }
   run_hook(CrashPoint::BeforeJournalAppend);
-  run_hook(CrashPoint::AfterJournalAppendBeforeFlush);
-  if (std::fwrite(record.data(), 1, record.size(), file) != record.size()) {
-    failure = ReasonCode::PersistCommitFailed;
-    return false;
+  bool written = std::fwrite(record.data(), 1, record.size(), file) == record.size();
+  if (written) {
+    run_hook(CrashPoint::AfterJournalAppendBeforeFlush);
+    written = config_.flush_to_device ? sync_file(file) : std::fflush(file) == 0;
   }
-  if (config_.flush_to_device && !sync_file(file)) {
+  if (!written) {
+    (void)discard_partial_record();
     failure = ReasonCode::PersistCommitFailed;
     return false;
   }
@@ -811,21 +879,56 @@ bool Store::append_record(const DurableState& state, ReasonCode& failure) {
   return true;
 }
 
+bool Store::discard_partial_record() {
+  if (file_handle_ != nullptr) {
+    std::fclose(static_cast<std::FILE*>(file_handle_));
+    file_handle_ = nullptr;
+  }
+  ReasonCode failure = ReasonCode::Ok;
+  if (journal_bytes_ < kJournalHeaderSize) {
+    // The snapshot covers everything, but the journal behind it has no header.
+    if (!rewrite_journal(commit_sequence_, snapshot_digest_, failure)) {
+      return false;
+    }
+  } else {
+    std::error_code ec;
+    std::filesystem::resize_file(journal_path_, journal_bytes_, ec);
+    if (ec) {
+      return false;
+    }
+  }
+  return open_journal_for_append(failure);
+}
+
 Status Store::commit(const DurableState& state) {
   if (forced_failure_ != ReasonCode::Ok) {
     const ReasonCode code = forced_failure_;
     forced_failure_ = ReasonCode::Ok;
     return Status::refused(code);
   }
-  if (!open_ || file_handle_ == nullptr) {
+  // Without a handle the last append or rewrite was interrupted. The journal is
+  // put in order before anything is written behind what it holds.
+  if (!open_ || (file_handle_ == nullptr && !discard_partial_record())) {
     return Status::refused(ReasonCode::RejectedStoreUnavailable);
   }
   ReasonCode failure = ReasonCode::Ok;
   if (!append_record(state, failure)) {
-    return Status::refused(failure);
+    if (failure != ReasonCode::PersistRotationRequired) {
+      return Status::refused(failure);
+    }
+    // No room left in the journal: the snapshot takes this commit itself.
+    const Status compacted = compact(state);
+    if (compacted.failed()) {
+      return compacted;
+    }
+    state_ = state;
+    state_.canonicalize_order();
+    has_state_ = true;
+    return compacted;
   }
   run_hook(CrashPoint::AfterJournalFlushBeforeSnapshot);
-  if (records_since_snapshot_ >= config_.compaction_record_threshold ||
+  if (records_since_snapshot_ >=
+          std::min(config_.compaction_record_threshold, config_.max_journal_records) ||
       journal_bytes_ >= config_.max_journal_bytes / 2U) {
     const Status compacted = compact(state);
     if (compacted.failed()) {
@@ -875,7 +978,6 @@ Status Store::compact(const DurableState& state) {
   std::memcpy(file_bytes.data() + 96, header_digest.bytes.data(), kDigestSize);
 
   run_hook(CrashPoint::AfterJournalFlushBeforeSnapshot);
-  run_hook(CrashPoint::AfterSnapshotWriteBeforeRename);
   ReasonCode failure = ReasonCode::Ok;
   if (!write_atomic(snapshot_path_, std::span<const std::byte>(file_bytes.data(), file_bytes.size()),
                     failure)) {
@@ -884,11 +986,14 @@ Status Store::compact(const DurableState& state) {
   run_hook(CrashPoint::AfterSnapshotRenameBeforeJournalRewrite);
   commit_sequence_ = next_sequence;
   snapshot_digest_ = payload_digest;
+  // From here on the snapshot holds everything: whatever is left of the journal
+  // is covered by it, and the state is durable even when the rewrite fails.
+  journal_bytes_ = 0;
   if (!rewrite_journal(next_sequence, payload_digest, failure)) {
-    return Status::refused(failure);
+    return Status::accepted(ReasonCode::PersistRotationRequired);
   }
   if (!open_journal_for_append(failure)) {
-    return Status::refused(failure);
+    return Status::accepted(ReasonCode::PersistRotationRequired);
   }
   run_hook(CrashPoint::AfterJournalRewriteBeforeAcknowledge);
   return Status::accepted(ReasonCode::RecoveryCompacted);

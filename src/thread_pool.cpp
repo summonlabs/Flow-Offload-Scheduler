@@ -35,12 +35,9 @@ bool ThreadPool::try_submit(Job job) {
   if (!job) {
     return false;
   }
-  bool run_inline = false;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    if (inline_mode_) {
-      run_inline = true;
-    } else {
+    if (!inline_mode_) {
       if (!running_ || stop_) {
         return false;
       }

@@ -204,6 +204,8 @@ enum class ReasonCode : std::uint32_t {
   switch (code) {
     case ReasonCode::PersistCommitted:
     case ReasonCode::PersistNotConfigured:
+    // The commit is durable; only the compaction after it has to be repeated.
+    case ReasonCode::PersistRotationRequired:
     case ReasonCode::RecoveryCompacted:
     case ReasonCode::RecoveryCleanReopen:
     case ReasonCode::RecoveryJournalReplayed:

@@ -48,14 +48,17 @@ class ChildProcess {
  private:
   void release();
 
+#if defined(_WIN32)
   void* process_{nullptr};
   void* thread_{nullptr};
   void* stdout_read_{nullptr};
   void* stdin_write_{nullptr};
-  bool running_{false};
-#if !defined(_WIN32)
+#else
+  int stdout_read_{-1};
+  int stdin_write_{-1};
   long long pid_{0};
 #endif
+  bool running_{false};
 };
 
 /// Creates a fresh empty directory under the system temporary directory and

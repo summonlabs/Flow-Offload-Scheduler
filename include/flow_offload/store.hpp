@@ -138,6 +138,9 @@ class Store {
   [[nodiscard]] bool rewrite_journal(std::uint64_t base_sequence, const Sha256Digest& base_digest,
                                      ReasonCode& failure);
   [[nodiscard]] bool open_journal_for_append(ReasonCode& failure);
+  /// Takes a half-written record back. Returns false when that is impossible, in
+  /// which case nothing may be appended behind it.
+  [[nodiscard]] bool discard_partial_record();
 
   StoreConfig config_{};
   std::filesystem::path snapshot_path_;

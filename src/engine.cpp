@@ -25,11 +25,11 @@ namespace {
 
 /// Identity of a declaration. The lifecycle is deliberately excluded: it is a
 /// dynamic property that changes as a target is drained, quiesced or removed,
-/// not part of what the target is.
+/// not part of what the target is. So is the topology generation: a newer one
+/// asks the owner to declare the same target again.
 [[nodiscard]] bool same_target_identity(const TargetDescriptor& a, const TargetDescriptor& b) noexcept {
   return a.target == b.target && a.incarnation == b.incarnation &&
-         a.capability_generation == b.capability_generation &&
-         a.topology_generation == b.topology_generation && a.domain == b.domain &&
+         a.capability_generation == b.capability_generation && a.domain == b.domain &&
          a.kind == b.kind && a.host == b.host && a.device == b.device &&
          a.capabilities == b.capabilities && a.capacity == b.capacity && a.reserved == b.reserved &&
          a.cost_class == b.cost_class && a.supports_stateful == b.supports_stateful &&
@@ -117,6 +117,19 @@ int refusal_priority(ReasonCode code) noexcept {
 
 Engine::Impl::Impl(const EngineConfig& engine_config)
     : config(engine_config), store(engine_config.store) {
+  // The compile-time bounds are what a stored state is read back with, so no
+  // configuration can lift one of them.
+  config.max_flows = std::min(config.max_flows, kMaxFlows);
+  config.max_targets = std::min(config.max_targets, kMaxTargets);
+  config.max_contracts = std::min(config.max_contracts, kMaxMigrationContracts);
+  config.max_migrations = std::min(config.max_migrations, kMaxMigrationRecords - kMaxHistoryRecords);
+  config.max_requests = std::min(config.max_requests, kMaxRequestRecords);
+  config.max_history = std::min(config.max_history, kMaxHistoryRecords);
+  config.max_evidence_sources = std::min(config.max_evidence_sources, kMaxEvidenceSources);
+  config.max_alternatives = std::min(config.max_alternatives, kMaxAlternatives);
+  config.max_rebalance_migrations = std::min(config.max_rebalance_migrations, kMaxRebalanceMigrations);
+  config.workers = std::min(config.workers, kMaxWorkers);
+  config.max_queue_depth = std::min(config.max_queue_depth, kMaxQueueDepth);
   store.set_crash_hook(engine_config.crash_hook, engine_config.crash_context);
 }
 
@@ -150,8 +163,11 @@ DurableState Engine::Impl::build_durable_locked() const {
   state.targets.reserve(targets.size());
   for (const auto& entry : targets) {
     TargetDescriptor descriptor = entry.second.descriptor;
-    // Liveness is never durable: a restart must re-establish it.
-    descriptor.lifecycle = TargetLifecycle::Unknown;
+    // Liveness is never durable: a restart must re-establish it. That a target is
+    // gone for good is no liveness, so it stays known.
+    if (!lifecycle_is_terminal(descriptor.lifecycle)) {
+      descriptor.lifecycle = TargetLifecycle::Unknown;
+    }
     state.targets.push_back(descriptor);
   }
   state.assignments.reserve(assignments.size());
@@ -208,6 +224,23 @@ Status Engine::Impl::persist_locked() {
   return status;
 }
 
+std::optional<EngineImage> Engine::Impl::image_locked() const {
+  if (!config.persistence_enabled) {
+    return std::nullopt;
+  }
+  return std::optional<EngineImage>{static_cast<const EngineImage&>(*this)};
+}
+
+Status Engine::Impl::commit_locked(std::optional<EngineImage>& before) {
+  const Status status = persist_locked();
+  if (status.failed() && before.has_value()) {
+    const std::uint64_t failures = counters.persist_failures;
+    static_cast<EngineImage&>(*this) = std::move(*before);
+    counters.persist_failures = failures;
+  }
+  return status;
+}
+
 CapacityVector Engine::Impl::committed_demand_for_locked(TargetId target) const {
   CapacityVector total{};
   for (const auto& entry : assignments) {
@@ -246,6 +279,24 @@ void Engine::Impl::recompute_scheduled_locked() {
     } else {
       target_it->second.scheduled = sum;
     }
+  }
+  // A flow on its way needs its room at the destination already: the place it was
+  // promised must still be there when it arrives.
+  for (const auto& entry : migrations) {
+    const MigrationIntent& intent = entry.second.intent;
+    if (!attempt_is_open(intent.phase)) {
+      continue;
+    }
+    const auto target_it = targets.find(intent.destination_target);
+    const auto flow_it = flows.find(intent.flow);
+    if (target_it == targets.end() || flow_it == flows.end()) {
+      continue;
+    }
+    CapacityVector sum{};
+    target_it->second.scheduled =
+        checked_add(target_it->second.scheduled, flow_it->second.demand, sum)
+            ? sum
+            : CapacityVector::saturated();
   }
 }
 
@@ -364,16 +415,54 @@ const StateHolder* Engine::Impl::find_holder_locked(ExclusiveStateKeyId key) con
 std::size_t Engine::Impl::migrations_in_flight_locked() const {
   std::size_t count = 0;
   for (const auto& entry : migrations) {
-    const MigrationPhase phase = entry.second.intent.phase;
-    if (phase != MigrationPhase::Completed && phase != MigrationPhase::Aborted &&
-        phase != MigrationPhase::Fenced) {
+    if (attempt_is_open(entry.second.intent.phase)) {
       ++count;
     }
   }
   return count;
 }
 
-void Engine::Impl::evict_history_locked() {
+bool Engine::Impl::attempt_in_flight_locked(FlowId flow) const {
+  return std::any_of(migrations.begin(), migrations.end(), [flow](const auto& entry) {
+    return entry.second.intent.flow == flow && attempt_is_open(entry.second.intent.phase);
+  });
+}
+
+void Engine::Impl::end_attempt_locked(MigrationRecord& record, MigrationPhase phase,
+                                      ReasonCode reason) {
+  record.intent.phase = phase;
+  record.abort_reason = reason;
+  std::uint64_t& counter =
+      phase == MigrationPhase::Fenced ? counters.migrations_fenced : counters.migrations_aborted;
+  counter = saturating_increment(counter);
+  for (auto& holder : holders) {
+    if (holder.second.pending_attempt == record.intent.attempt) {
+      holder.second.handoff_pending = false;
+      holder.second.pending_attempt = MigrationAttemptId{};
+    }
+  }
+  const auto fence_it = fences.find(record.intent.fence);
+  if (fence_it != fences.end()) {
+    fence_it->second.active = false;
+    fence_it->second.reason = reason;
+  }
+  const auto assignment_it = assignments.find(record.intent.flow);
+  if (assignment_it != assignments.end()) {
+    assignment_it->second.effect = EffectState::Unknown;
+  }
+}
+
+void Engine::Impl::end_attempts_at_locked(TargetId target, ReasonCode reason) {
+  for (auto& entry : migrations) {
+    MigrationRecord& record = entry.second;
+    if (attempt_is_open(record.intent.phase) &&
+        (record.intent.source_target == target || record.intent.destination_target == target)) {
+      end_attempt_locked(record, MigrationPhase::Aborted, reason);
+    }
+  }
+}
+
+void Engine::Impl::evict_history_locked(RequestId latest) {
   while (recommendations.size() > config.max_history) {
     recommendations.erase(recommendations.begin());
     counters.history_evictions = saturating_increment(counters.history_evictions);
@@ -383,7 +472,29 @@ void Engine::Impl::evict_history_locked() {
     counters.history_evictions = saturating_increment(counters.history_evictions);
   }
   while (requests.size() > config.max_requests) {
-    requests.erase(requests.begin());
+    // Callers choose the identifiers, so the smallest is not the oldest: the
+    // schedule generation a request was answered with is.
+    auto oldest = requests.end();
+    for (auto it = requests.begin(); it != requests.end(); ++it) {
+      if (it->first != latest &&
+          (oldest == requests.end() ||
+           it->second.schedule_generation < oldest->second.schedule_generation)) {
+        oldest = it;
+      }
+    }
+    requests.erase(oldest == requests.end() ? requests.begin() : oldest);
+    counters.history_evictions = saturating_increment(counters.history_evictions);
+  }
+  // Attempts that ended are history as well. Attempt identifiers grow, so the
+  // first one that ended is the oldest.
+  std::size_t ended = migrations.size() - migrations_in_flight_locked();
+  for (auto it = migrations.begin(); it != migrations.end() && ended > config.max_history;) {
+    if (attempt_is_open(it->second.intent.phase)) {
+      ++it;
+      continue;
+    }
+    it = migrations.erase(it);
+    --ended;
     counters.history_evictions = saturating_increment(counters.history_evictions);
   }
 }
@@ -490,11 +601,13 @@ void Engine::Impl::restore_locked(const DurableState& state) {
 
   std::uint64_t max_assignment = 0;
   for (const auto& entry : assignments) {
-    max_assignment = std::max(max_assignment, entry.second.assignment.value());
+    max_assignment = std::max({max_assignment, entry.second.assignment.value(),
+                               entry.second.supersedes.value()});
   }
   std::uint64_t max_attempt = 0;
   for (const auto& entry : migrations) {
     max_attempt = std::max(max_attempt, entry.second.intent.attempt.value());
+    max_assignment = std::max(max_assignment, entry.second.intent.source_assignment.value());
   }
   std::uint64_t max_fence = 0;
   for (const auto& entry : fences) {
@@ -507,7 +620,6 @@ void Engine::Impl::restore_locked(const DurableState& state) {
   next_authorization = 1;
 
   rebuild_holders_locked();
-  recompute_scheduled_locked();
 
   // Fence everything that was in flight when the previous incarnation ended.
   for (auto& entry : migrations) {
@@ -524,6 +636,7 @@ void Engine::Impl::restore_locked(const DurableState& state) {
     entry.second.handoff_pending = false;
     entry.second.pending_attempt = MigrationAttemptId{};
   }
+  recompute_scheduled_locked();
 }
 
 // ===========================================================================
@@ -563,6 +676,12 @@ Status Engine::open() {
         previous_boot = state.boot;
         s.restore_locked(state);
       }
+    } else if (s.epoch.is_valid()) {
+      // Opened before: this is a restart, also without a store. What the previous
+      // incarnation authorised must not hold in this one.
+      previous_epoch = s.epoch;
+      previous_boot = s.boot;
+      s.restore_locked(s.build_durable_locked());
     }
     if (previous_epoch.value() == std::numeric_limits<std::uint64_t>::max()) {
       return Status::refused(ReasonCode::RejectedInternalInvariant);
@@ -672,12 +791,18 @@ Status Engine::register_flow(const FlowDescriptor& flow) {
   if (flow.locality != LocalityKind::None && !flow.locality_anchor.is_valid()) {
     return Status::refused(ReasonCode::RejectedMalformedInput);
   }
+  if (has_unknown_capability(flow.required_capabilities)) {
+    return Status::refused(ReasonCode::RejectedUnknownCapability);
+  }
+
+  std::optional<EngineImage> before;
   ReasonCode outcome = ReasonCode::AcceptedFlowRegistered;
   const auto it = s.flows.find(flow.flow);
   if (it == s.flows.end()) {
     if (s.flows.size() >= s.config.max_flows) {
       return Status::refused(ReasonCode::RejectedResourceExhausted);
     }
+    before = s.image_locked();
     s.flows.emplace(flow.flow, flow);
     s.counters.flows_registered = saturating_increment(s.counters.flows_registered);
   } else if (it->second == flow) {
@@ -690,35 +815,26 @@ Status Engine::register_flow(const FlowDescriptor& flow) {
     // A new generation supersedes the previous processing incarnation: the old
     // exclusive state and any placement derived from it are released, and every
     // in-flight attempt for the old generation is fenced.
+    before = s.image_locked();
     if (it->second.statefulness == Statefulness::Stateful) {
       const auto holder_it = s.holders.find(it->second.exclusive_state_key);
       if (holder_it != s.holders.end() && holder_it->second.flow == flow.flow) {
         s.holders.erase(holder_it);
       }
     }
-    const auto assignment_it = s.assignments.find(flow.flow);
-    if (assignment_it != s.assignments.end()) {
-      s.assignments.erase(assignment_it);
-      s.recompute_scheduled_locked();
-    }
+    s.assignments.erase(flow.flow);
     for (auto& entry : s.migrations) {
-      MigrationRecord& record = entry.second;
-      if (record.intent.flow != flow.flow) {
-        continue;
+      if (entry.second.intent.flow == flow.flow && attempt_is_open(entry.second.intent.phase)) {
+        s.end_attempt_locked(entry.second, MigrationPhase::Fenced,
+                             ReasonCode::RejectedStaleFlowGeneration);
       }
-      if (record.intent.phase == MigrationPhase::Completed ||
-          record.intent.phase == MigrationPhase::Aborted ||
-          record.intent.phase == MigrationPhase::Fenced) {
-        continue;
-      }
-      record.intent.phase = MigrationPhase::Fenced;
-      record.abort_reason = ReasonCode::RejectedStaleFlowGeneration;
-      s.counters.migrations_fenced = saturating_increment(s.counters.migrations_fenced);
     }
+    s.recompute_scheduled_locked();
     it->second = flow;
     outcome = ReasonCode::AcceptedFlowUpdated;
   }
-  const Status persisted = s.persist_locked();
+
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -738,6 +854,7 @@ Status Engine::remove_flow(FlowId flow, FlowGeneration generation) {
   if (generation.is_valid() && generation != it->second.generation) {
     return Status::refused(ReasonCode::RejectedStaleFlowGeneration);
   }
+  std::optional<EngineImage> before = s.image_locked();
   if (it->second.statefulness == Statefulness::Stateful) {
     const auto holder_it = s.holders.find(it->second.exclusive_state_key);
     if (holder_it != s.holders.end() && holder_it->second.flow == flow) {
@@ -745,25 +862,15 @@ Status Engine::remove_flow(FlowId flow, FlowGeneration generation) {
     }
   }
   s.flows.erase(it);
-  if (s.assignments.erase(flow) > 0U) {
-    s.recompute_scheduled_locked();
-  }
+  s.assignments.erase(flow);
   for (auto& entry : s.migrations) {
-    MigrationRecord& record = entry.second;
-    if (record.intent.flow != flow) {
-      continue;
+    if (entry.second.intent.flow == flow && attempt_is_open(entry.second.intent.phase)) {
+      s.end_attempt_locked(entry.second, MigrationPhase::Fenced, ReasonCode::RejectedUnknownFlow);
     }
-    if (record.intent.phase == MigrationPhase::Completed ||
-        record.intent.phase == MigrationPhase::Aborted ||
-        record.intent.phase == MigrationPhase::Fenced) {
-      continue;
-    }
-    record.intent.phase = MigrationPhase::Fenced;
-    record.abort_reason = ReasonCode::RejectedUnknownFlow;
-    s.counters.migrations_fenced = saturating_increment(s.counters.migrations_fenced);
   }
+  s.recompute_scheduled_locked();
   (void)s.issue_fence_locked(flow, TargetId{}, ReasonCode::RejectedFencedBySupersession, Timestamp{});
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -797,13 +904,18 @@ Status Engine::declare_target(const TargetDescriptor& target) {
   if (target.topology_generation < s.topology_generation) {
     return Status::refused(ReasonCode::RejectedStaleTopologyGeneration);
   }
+  if (has_unknown_capability(target.capabilities)) {
+    return Status::refused(ReasonCode::RejectedUnknownCapability);
+  }
 
+  std::optional<EngineImage> before;
   ReasonCode outcome = ReasonCode::AcceptedTargetRegistered;
   const auto it = s.targets.find(target.target);
   if (it == s.targets.end()) {
     if (s.targets.size() >= s.config.max_targets) {
       return Status::refused(ReasonCode::RejectedResourceExhausted);
     }
+    before = s.image_locked();
     TargetState state{};
     state.descriptor = target;
     state.declared = true;
@@ -815,6 +927,16 @@ Status Engine::declare_target(const TargetDescriptor& target) {
       return Status::refused(ReasonCode::RejectedStaleIncarnation);
     }
     if (target.incarnation == existing.descriptor.incarnation) {
+      if (target.source.is_valid() && target.source == existing.descriptor.source &&
+          target.source_sequence < existing.descriptor.source_sequence) {
+        // An older word of the same owner, delivered late.
+        return Status::refused(ReasonCode::RejectedReplayedEvidence);
+      }
+      if (lifecycle_is_terminal(existing.descriptor.lifecycle) &&
+          !lifecycle_is_terminal(target.lifecycle)) {
+        // Removed is final: the target can only come back as a new incarnation.
+        return Status::refused(ReasonCode::RejectedTargetRemoved);
+      }
       if (target.capability_generation < existing.descriptor.capability_generation) {
         return Status::refused(ReasonCode::RejectedStaleCapabilityGeneration);
       }
@@ -823,7 +945,11 @@ Status Engine::declare_target(const TargetDescriptor& target) {
           return Status::refused(ReasonCode::RejectedConflictingDuplicate);
         }
         const bool changed = !existing.declared ||
-                             existing.descriptor.lifecycle != target.lifecycle;
+                             existing.descriptor.lifecycle != target.lifecycle ||
+                             existing.descriptor.topology_generation != target.topology_generation;
+        if (changed) {
+          before = s.image_locked();
+        }
         existing.descriptor = target;
         existing.declared = true;
         if (!changed) {
@@ -836,11 +962,13 @@ Status Engine::declare_target(const TargetDescriptor& target) {
         // no longer be authorised or verified, so its effect is demoted. The
         // recorded generations are left as the historical fact of what was
         // decided rather than being rewritten to look current.
+        before = s.image_locked();
         for (auto& entry : s.assignments) {
           if (entry.second.target == target.target) {
             entry.second.effect = EffectState::Unknown;
           }
         }
+        s.end_attempts_at_locked(target.target, ReasonCode::RejectedStaleCapabilityGeneration);
         existing.descriptor = target;
         existing.declared = true;
         existing.has_load = false;
@@ -850,28 +978,16 @@ Status Engine::declare_target(const TargetDescriptor& target) {
     } else {
       // New incarnation: everything derived from the previous incarnation is
       // stale and must not be reused.
+      before = s.image_locked();
       for (auto& entry : s.assignments) {
         if (entry.second.target == target.target) {
           entry.second.effect = EffectState::Unknown;
         }
       }
-      for (auto& entry : s.migrations) {
-        MigrationRecord& record = entry.second;
-        const bool touches = record.intent.source_target == target.target ||
-                             record.intent.destination_target == target.target;
-        if (!touches || record.intent.phase == MigrationPhase::Completed ||
-            record.intent.phase == MigrationPhase::Aborted ||
-            record.intent.phase == MigrationPhase::Fenced) {
-          continue;
-        }
-        record.intent.phase = MigrationPhase::Aborted;
-        record.abort_reason = ReasonCode::RejectedStaleIncarnation;
-        s.counters.migrations_aborted = saturating_increment(s.counters.migrations_aborted);
-      }
+      s.end_attempts_at_locked(target.target, ReasonCode::RejectedStaleIncarnation);
       for (auto& entry : s.holders) {
         if (entry.second.target == target.target) {
           entry.second.incarnation = target.incarnation;
-          entry.second.handoff_pending = false;
         }
       }
       existing = TargetState{};
@@ -896,8 +1012,11 @@ Status Engine::declare_target(const TargetDescriptor& target) {
       }
     }
   }
+  if (lifecycle_is_terminal(target.lifecycle)) {
+    s.end_attempts_at_locked(target.target, ReasonCode::RejectedTargetRemoved);
+  }
   s.recompute_scheduled_locked();
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -917,6 +1036,10 @@ Status Engine::remove_target(TargetId target, TargetIncarnation incarnation, Tim
   if (incarnation.is_valid() && incarnation != it->second.descriptor.incarnation) {
     return Status::refused(ReasonCode::RejectedStaleIncarnation);
   }
+  if (it->second.declared && lifecycle_is_terminal(it->second.descriptor.lifecycle)) {
+    return Status::accepted(ReasonCode::AcceptedNoChangeRequired);
+  }
+  std::optional<EngineImage> before = s.image_locked();
   // The descriptor stays trustworthy - the owner has told us exactly what
   // happened - but the lifecycle makes it unusable for new flows.
   it->second.declared = true;
@@ -931,30 +1054,11 @@ Status Engine::remove_target(TargetId target, TargetIncarnation incarnation, Tim
   }
   // Target disappearance mid-migration: every attempt that touches it is
   // aborted rather than left pending against a target that no longer exists.
-  for (auto& entry : s.migrations) {
-    MigrationRecord& record = entry.second;
-    if (record.intent.phase == MigrationPhase::Completed ||
-        record.intent.phase == MigrationPhase::Aborted ||
-        record.intent.phase == MigrationPhase::Fenced) {
-      continue;
-    }
-    if (record.intent.source_target != target && record.intent.destination_target != target) {
-      continue;
-    }
-    record.intent.phase = MigrationPhase::Aborted;
-    record.abort_reason = ReasonCode::RejectedTargetRemoved;
-    s.counters.migrations_aborted = saturating_increment(s.counters.migrations_aborted);
-    for (auto& holder : s.holders) {
-      if (holder.second.pending_attempt == record.intent.attempt) {
-        holder.second.handoff_pending = false;
-        holder.second.pending_attempt = MigrationAttemptId{};
-      }
-    }
-  }
+  s.end_attempts_at_locked(target, ReasonCode::RejectedTargetRemoved);
   (void)s.issue_fence_locked(FlowId{}, target, ReasonCode::RejectedTargetRemoved, instant);
   s.counters.targets_removed = saturating_increment(s.counters.targets_removed);
   s.recompute_scheduled_locked();
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -967,98 +1071,89 @@ Status Engine::ingest_load(const LoadEvidence& evidence, Timestamp evaluation_in
   if (!s.open) {
     return Status::refused(ReasonCode::RejectedShuttingDown);
   }
+  const auto reject = [&s](ReasonCode code) {
+    s.counters.evidence_rejected = saturating_increment(s.counters.evidence_rejected);
+    return Status::refused(code);
+  };
   if (!evidence.target.is_valid() || !evidence.source.is_valid() ||
       !evidence.source_sequence.is_valid()) {
-    return Status::refused(ReasonCode::RejectedMalformedInput);
+    return reject(ReasonCode::RejectedMalformedInput);
   }
   if (evidence.state == EvidenceState::Unknown) {
-    return Status::refused(ReasonCode::RejectedMissingEvidence);
+    return reject(ReasonCode::RejectedMissingEvidence);
   }
   const auto it = s.targets.find(evidence.target);
   if (it == s.targets.end()) {
-    return Status::refused(ReasonCode::RejectedUnknownTarget);
+    return reject(ReasonCode::RejectedUnknownTarget);
   }
-  if (evidence.incarnation != it->second.descriptor.incarnation) {
-    return Status::refused(ReasonCode::RejectedStaleIncarnation);
+  TargetState& target = it->second;
+  if (evidence.incarnation != target.descriptor.incarnation) {
+    return reject(ReasonCode::RejectedStaleIncarnation);
   }
-  if (evidence.capability_generation != it->second.descriptor.capability_generation) {
-    return Status::refused(ReasonCode::RejectedStaleCapabilityGeneration);
+  if (evidence.capability_generation != target.descriptor.capability_generation) {
+    return reject(ReasonCode::RejectedStaleCapabilityGeneration);
   }
 
+  const bool same_source_as_current = target.has_load && target.load.source == evidence.source;
   const auto mark_it = s.watermarks.find(evidence.source);
   if (mark_it != s.watermarks.end()) {
     const SourceWatermark& mark = mark_it->second;
     if (evidence.source_sequence < mark.sequence) {
-      s.counters.evidence_rejected = saturating_increment(s.counters.evidence_rejected);
-      return Status::refused(ReasonCode::RejectedReplayedEvidence);
+      return reject(ReasonCode::RejectedReplayedEvidence);
     }
+    if (evidence.source_sequence == mark.sequence) {
+      if (same_source_as_current && evidence == target.load) {
+        s.counters.evidence_idempotent = saturating_increment(s.counters.evidence_idempotent);
+        return Status::accepted(ReasonCode::AcceptedIdempotentReplay);
+      }
+      // The same number again. After a restart its owner supplies the newest
+      // observation once more; with other content it contradicts itself.
+      if (same_source_as_current || mark.target != evidence.target ||
+          mark.incarnation != evidence.incarnation ||
+          mark.capability_generation != evidence.capability_generation) {
+        return reject(ReasonCode::RejectedConflictingDuplicate);
+      }
+    }
+  } else if (s.watermarks.size() >= s.config.max_evidence_sources) {
+    return reject(ReasonCode::RejectedResourceExhausted);
   }
 
-  const bool same_source_as_current = it->second.has_load && it->second.load.source == evidence.source;
-  if (it->second.has_load && same_source_as_current &&
-      evidence.source_sequence == it->second.load.source_sequence) {
-    if (evidence == it->second.load) {
-      s.counters.evidence_idempotent = saturating_increment(s.counters.evidence_idempotent);
-      return Status::accepted(ReasonCode::AcceptedIdempotentReplay);
-    }
-    s.counters.evidence_rejected = saturating_increment(s.counters.evidence_rejected);
-    return Status::refused(ReasonCode::RejectedConflictingDuplicate);
+  if (evaluation_instant.is_set() && evidence.observed_at > evaluation_instant) {
+    // Nobody can have observed this yet. Taken in, it would look fresh for ever
+    // and shut out every real observation after it.
+    return reject(ReasonCode::RejectedOutOfOrderEvidence);
   }
 
-  if (it->second.has_load && evidence.observed_at < it->second.load.observed_at) {
+  const bool same_content = target.has_load && evidence.state == target.load.state &&
+                            evidence.utilized == target.load.utilized;
+  const bool older = target.has_load && evidence.observed_at < target.load.observed_at;
+  if (older && !same_content) {
     // Out-of-order delivery. It is accepted only when it agrees with what is
     // already known, so an older observation can never overwrite a newer one.
-    if (evidence.state == it->second.load.state && evidence.utilized == it->second.load.utilized) {
-      SourceWatermark& mark = s.watermarks[evidence.source];
-      mark.source = evidence.source;
-      if (evidence.source_sequence > mark.sequence) {
-        mark.sequence = evidence.source_sequence;
-      }
-      s.counters.evidence_accepted = saturating_increment(s.counters.evidence_accepted);
-      return Status::accepted(ReasonCode::AcceptedIdempotentReplay);
-    }
-    s.counters.evidence_rejected = saturating_increment(s.counters.evidence_rejected);
-    return Status::refused(ReasonCode::RejectedOutOfOrderEvidence);
+    return reject(ReasonCode::RejectedOutOfOrderEvidence);
   }
-
-  if (s.watermarks.size() >= s.config.max_evidence_sources &&
-      s.watermarks.find(evidence.source) == s.watermarks.end()) {
-    return Status::refused(ReasonCode::RejectedResourceExhausted);
-  }
-
-  TargetState& target = it->second;
-  if (target.has_load && !same_source_as_current) {
-    if (evidence.observed_at == target.load.observed_at &&
-        evidence.utilized != target.load.utilized) {
-      target.conflicting = true;
-      target.conflict_peer = evidence;
-      s.counters.evidence_conflicts = saturating_increment(s.counters.evidence_conflicts);
-    } else if (evidence.observed_at == target.load.observed_at) {
-      target.conflict_peer = evidence;
-    } else {
-      // A strictly newer observation from another source resolves any conflict.
-      target.conflicting = false;
-      target.conflict_peer = LoadEvidence{};
-    }
-  } else if (!target.has_load) {
-    target.conflicting = false;
-  } else if (same_source_as_current) {
-    target.conflicting = false;
-    target.conflict_peer = LoadEvidence{};
-  }
-  target.load = evidence;
-  target.has_load = true;
 
   SourceWatermark& mark = s.watermarks[evidence.source];
   mark.source = evidence.source;
-  if (evidence.source_sequence > mark.sequence) {
-    mark.sequence = evidence.source_sequence;
-  }
+  mark.sequence = evidence.source_sequence;
   mark.capability_generation = evidence.capability_generation;
   mark.target = evidence.target;
   mark.incarnation = evidence.incarnation;
   s.counters.evidence_accepted = saturating_increment(s.counters.evidence_accepted);
-  (void)evaluation_instant;
+  if (older) {
+    return Status::accepted(ReasonCode::AcceptedIdempotentReplay);
+  }
+
+  if (!target.has_load || evidence.observed_at > target.load.observed_at) {
+    // Only a strictly newer observation resolves a conflict.
+    target.conflicting = false;
+  } else if (!same_source_as_current && !same_content) {
+    // Two sources disagree about the same instant.
+    target.conflicting = true;
+    s.counters.evidence_conflicts = saturating_increment(s.counters.evidence_conflicts);
+  }
+  target.load = evidence;
+  target.has_load = true;
   return Status::accepted(ReasonCode::AcceptedEvidenceRecorded);
 }
 
@@ -1076,6 +1171,9 @@ Status Engine::set_policy(const Policy& policy) {
       policy.max_cost_class == CostClass::Unknown || policy.load_model == LoadModel::Unknown) {
     return Status::refused(ReasonCode::RejectedMissingEvidence);
   }
+  if (has_unknown_capability(policy.required_capabilities)) {
+    return Status::refused(ReasonCode::RejectedUnknownCapability);
+  }
   Policy canonical = policy;
   canonicalize(canonical);
   if (s.policy_present) {
@@ -1089,10 +1187,11 @@ Status Engine::set_policy(const Policy& policy) {
       return Status::refused(ReasonCode::RejectedConflictingDuplicate);
     }
   }
+  std::optional<EngineImage> before = s.image_locked();
   s.policy = canonical;
   s.policy_present = true;
   s.policy_generation = canonical.generation;
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1114,6 +1213,7 @@ Status Engine::set_topology_generation(TopologyGeneration generation) {
   if (generation == s.topology_generation) {
     return Status::accepted(ReasonCode::AcceptedNoChangeRequired);
   }
+  std::optional<EngineImage> before = s.image_locked();
   s.topology_generation = generation;
   for (auto& entry : s.targets) {
     if (entry.second.descriptor.topology_generation < generation) {
@@ -1122,7 +1222,7 @@ Status Engine::set_topology_generation(TopologyGeneration generation) {
       entry.second.conflicting = false;
     }
   }
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1148,8 +1248,9 @@ Status Engine::register_migration_contract(const MigrationContract& contract) {
   if (s.contracts.size() >= s.config.max_contracts) {
     return Status::refused(ReasonCode::RejectedResourceExhausted);
   }
+  std::optional<EngineImage> before = s.image_locked();
   s.contracts.emplace(contract.id, contract);
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1281,6 +1382,15 @@ Status Engine::issue_intent(const Authorization& authorization, MigrationIntent&
     return Status::refused(ReasonCode::RejectedAuthorizationMissing);
   }
   const Authorization& stored = auth_it->second;
+  // Identifiers start again with every incarnation. What was granted is the
+  // whole record, so a grant of an earlier incarnation never stands for the one
+  // that has its number now.
+  if (authorization.epoch != stored.epoch || authorization.boot != stored.boot) {
+    return Status::refused(ReasonCode::RejectedFencedByRestart);
+  }
+  if (authorization.digest != stored.digest) {
+    return Status::refused(ReasonCode::RejectedAuthorizationMissing);
+  }
   if (stored.outcome != ReasonCode::AcceptedAuthorizationGranted) {
     return Status::refused(ReasonCode::RejectedAuthorizationSuperseded);
   }
@@ -1306,6 +1416,10 @@ Status Engine::issue_intent(const Authorization& authorization, MigrationIntent&
     return Status::refused(ReasonCode::RejectedRecommendationMismatch);
   }
   const Assignment& source = assignment_it->second;
+  if (source.target != stored.target || source.incarnation != stored.incarnation) {
+    // Granted for a place the flow has left since.
+    return Status::refused(ReasonCode::RejectedRecommendationMismatch);
+  }
   if (!inout.destination_target.is_valid() || !inout.destination_incarnation.is_valid()) {
     return Status::refused(ReasonCode::RejectedMalformedInput);
   }
@@ -1336,6 +1450,9 @@ Status Engine::issue_intent(const Authorization& authorization, MigrationIntent&
   }
   if (s.migrations_in_flight_locked() >= s.config.max_migrations) {
     return Status::refused(ReasonCode::RejectedMigrationLimitReached);
+  }
+  if (s.attempt_in_flight_locked(stored.flow)) {
+    return Status::refused(ReasonCode::RejectedMigrationAlreadyInFlight);
   }
 
   MigrationContractId contract_id{};
@@ -1379,6 +1496,20 @@ Status Engine::issue_intent(const Authorization& authorization, MigrationIntent&
     }
   }
 
+  // Moving a flow takes what placing it takes: a destination that policy allows,
+  // that can run it, and that has room for it beside everything promised already.
+  if (!s.domain_permitted_locked(destination_it->second.descriptor.domain)) {
+    return Status::refused(ReasonCode::RejectedPolicyForbidsDomain);
+  }
+  CandidateView destination{};
+  const ReasonCode verdict = s.evaluate_target_locked(
+      flow, destination_it->second, inout.issued_at.is_set() ? inout.issued_at : stored.granted_at,
+      destination);
+  if (verdict != ReasonCode::Ok) {
+    return Status::refused(verdict);
+  }
+
+  std::optional<EngineImage> before = s.image_locked();
   MigrationIntent intent{};
   intent.attempt = MigrationAttemptId{s.next_attempt};
   s.next_attempt = saturating_increment(s.next_attempt);
@@ -1416,7 +1547,8 @@ Status Engine::issue_intent(const Authorization& authorization, MigrationIntent&
     holder.pending_attempt = intent.attempt;
   }
   s.counters.migrations_issued = saturating_increment(s.counters.migrations_issued);
-  const Status persisted = s.persist_locked();
+  s.recompute_scheduled_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1494,23 +1626,19 @@ Status Engine::acknowledge(const MigrationAcknowledgement& acknowledgement) {
     s.counters.acknowledgements_rejected = saturating_increment(s.counters.acknowledgements_rejected);
     return Status::refused(ReasonCode::RejectedMigrationAckOutOfOrder);
   }
+  std::optional<EngineImage> before = s.image_locked();
   *slot = acknowledgement;
   *flag = true;
   s.counters.acknowledgements_accepted = saturating_increment(s.counters.acknowledgements_accepted);
   if (!acknowledgement.accepted) {
-    record.intent.phase = MigrationPhase::Aborted;
-    record.abort_reason = acknowledgement.reason == ReasonCode::Ok ? ReasonCode::RejectedMigrationFenced
-                                                                  : acknowledgement.reason;
-    s.counters.migrations_aborted = saturating_increment(s.counters.migrations_aborted);
-    for (auto& holder : s.holders) {
-      if (holder.second.pending_attempt == record.intent.attempt) {
-        holder.second.handoff_pending = false;
-        holder.second.pending_attempt = MigrationAttemptId{};
-      }
-    }
-    const Status persisted = s.persist_locked();
-    if (persisted.failed() && persisted.code() != ReasonCode::PersistNotConfigured &&
-        persisted.code() != ReasonCode::RecoveryCompacted) {
+    s.end_attempt_locked(record, MigrationPhase::Aborted,
+                         acknowledgement.reason == ReasonCode::Ok
+                             ? ReasonCode::RejectedMigrationFenced
+                             : acknowledgement.reason);
+    s.evict_history_locked();
+    s.recompute_scheduled_locked();
+    const Status persisted = s.commit_locked(before);
+    if (persisted.failed()) {
       return persisted;
     }
     return Status::accepted(ReasonCode::AcceptedMigrationAborted);
@@ -1521,7 +1649,7 @@ Status Engine::acknowledge(const MigrationAcknowledgement& acknowledgement) {
   if (assignment_it != s.assignments.end()) {
     assignment_it->second.effect = EffectState::Acknowledged;
   }
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1583,6 +1711,7 @@ Status Engine::report_applied(const AppliedEffect& effect) {
     s.counters.effects_rejected = saturating_increment(s.counters.effects_rejected);
     return Status::refused(ReasonCode::RejectedMissingEvidence);
   }
+  std::optional<EngineImage> before = s.image_locked();
   record.applied = effect;
   record.effect_applied = true;
   record.intent.phase = MigrationPhase::EffectApplied;
@@ -1591,7 +1720,7 @@ Status Engine::report_applied(const AppliedEffect& effect) {
     assignment_it->second.effect = EffectState::Applied;
   }
   s.counters.effects_applied = saturating_increment(s.counters.effects_applied);
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1679,6 +1808,10 @@ Status Engine::observe(const EffectObservation& observation) {
     s.counters.observations_rejected = saturating_increment(s.counters.observations_rejected);
     return Status::refused(ReasonCode::RejectedMigrationEffectBeforeAck);
   }
+  if (observation.flow_generation != record.intent.flow_generation) {
+    s.counters.observations_rejected = saturating_increment(s.counters.observations_rejected);
+    return Status::refused(ReasonCode::RejectedStaleFlowGeneration);
+  }
   if (observation.target != record.intent.destination_target) {
     s.counters.observations_rejected = saturating_increment(s.counters.observations_rejected);
     return Status::refused(ReasonCode::RejectedConflictingAuthority);
@@ -1696,6 +1829,7 @@ Status Engine::observe(const EffectObservation& observation) {
     return Status::refused(ReasonCode::RejectedMigrationVerificationMismatch);
   }
 
+  std::optional<EngineImage> before = s.image_locked();
   record.effect_verified = true;
   record.verified_digest = observation.effect_digest;
   record.intent.phase = MigrationPhase::Completed;
@@ -1738,8 +1872,9 @@ Status Engine::observe(const EffectObservation& observation) {
   }
   s.counters.effects_verified = saturating_increment(s.counters.effects_verified);
   s.counters.migrations_completed = saturating_increment(s.counters.migrations_completed);
+  s.evict_history_locked();
   s.recompute_scheduled_locked();
-  const Status persisted = s.persist_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1763,26 +1898,13 @@ Status Engine::abort_migration(MigrationAttemptId attempt, ReasonCode reason, Ti
   if (record.intent.phase == MigrationPhase::Aborted || record.intent.phase == MigrationPhase::Fenced) {
     return Status::accepted(ReasonCode::AcceptedNoChangeRequired);
   }
-  record.intent.phase = MigrationPhase::Aborted;
-  record.abort_reason = reason == ReasonCode::Ok ? ReasonCode::RejectedMigrationFenced : reason;
-  s.counters.migrations_aborted = saturating_increment(s.counters.migrations_aborted);
-  for (auto& holder : s.holders) {
-    if (holder.second.pending_attempt == attempt) {
-      holder.second.handoff_pending = false;
-      holder.second.pending_attempt = MigrationAttemptId{};
-    }
-  }
-  const auto fence_it = s.fences.find(record.intent.fence);
-  if (fence_it != s.fences.end()) {
-    fence_it->second.active = false;
-    fence_it->second.reason = record.abort_reason;
-  }
-  const auto assignment_it = s.assignments.find(record.intent.flow);
-  if (assignment_it != s.assignments.end()) {
-    assignment_it->second.effect = EffectState::Unknown;
-  }
+  std::optional<EngineImage> before = s.image_locked();
+  s.end_attempt_locked(record, MigrationPhase::Aborted,
+                       reason == ReasonCode::Ok ? ReasonCode::RejectedMigrationFenced : reason);
   (void)instant;
-  const Status persisted = s.persist_locked();
+  s.evict_history_locked();
+  s.recompute_scheduled_locked();
+  const Status persisted = s.commit_locked(before);
   if (persisted.failed()) {
     return persisted;
   }
@@ -1945,6 +2067,9 @@ Status Engine::cancel(OperationId id) {
       // The placement may already have been committed. Reporting success here
       // would claim a cancellation that cannot be honoured.
       return Status::refused(ReasonCode::RejectedCancelled);
+    }
+    if (operation.cancel_requested) {
+      return Status::accepted(ReasonCode::AcceptedNoChangeRequired);
     }
     operation.cancel_requested = true;
   }
